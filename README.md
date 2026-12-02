@@ -4,16 +4,16 @@ A lightweight [Zigbee2MQTT](https://www.zigbee2mqtt.io/) replacement written in 
 (ARMv6, 512 MB RAM) and the SMLIGHT SLZB-06 coordinator (CC2652P, Z-Stack ZNP, TCP port 6638 or USB). Goal: stay
 compatible with the Zigbee2MQTT MQTT API so Home Assistant does not notice the swap.
 
-Status: phase 0 (scaffold). The first target device is a Tuya two-channel dimmer.
+Status: phase 1 (talking to the coordinator). The first target device is a Tuya two-channel dimmer.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `crates/znp` | Z-Stack MT frames (`0xFE ... FCS` codec); transport and SREQ/SRSP correlation to follow |
+| `crates/znp` | Z-Stack MT frames, TCP/serial transport, SREQ/SRSP client, typed startup commands |
 | `crates/zcl` | ZCL frames and clusters, ZDO (phase 2) |
 | `crates/devices` | device definitions and converters (phase 2) |
-| `crates/bridge` | the `z2m-rs` binary, Z2M-compatible MQTT API (phase 3) |
+| `crates/bridge` | the `z2m-rs` binary: coordinator probe and startup now, Z2M-compatible MQTT API in phase 3 |
 | `tools/znp-tap` | TCP proxy that records ZNP frames between Z2M and the coordinator |
 | `docker/` | reference Zigbee2MQTT + Mosquitto for debugging and comparison |
 
@@ -27,6 +27,22 @@ scp target/arm-unknown-linux-musleabihf/release/z2m-rs pi@raspberrypi.local:
 
 The Pi Zero and Zero W are ARMv6: an `armv7-*` target fails with "Illegal instruction". For a Pi Zero 2 W running a
 64-bit OS use `aarch64-unknown-linux-musl`. CI builds the ARMv6 binary on every PR (artifact `pi-zero-armv6`).
+
+## Talking to the coordinator
+
+Stop Zigbee2MQTT first: the SLZB-06 serves one TCP client at a time.
+
+```sh
+# Read-only: prints firmware, IEEE address, PAN ID, extended PAN ID and channel. Changes nothing.
+z2m-rs --coordinator tcp://<slzb-ip>:6638
+
+# Resumes the network stored in the adapter and registers endpoint 1.
+z2m-rs --coordinator tcp://<slzb-ip>:6638 --start
+```
+
+`--start` refuses to run on an adapter without a commissioned network: z2m-rs cannot form a network yet, so form it
+with Zigbee2MQTT first. Set `RUST_LOG=znp=trace` to see every frame. USB adapters take a device path instead,
+e.g. `--coordinator /dev/ttyUSB0`.
 
 ## Reference Zigbee2MQTT and frame capture
 

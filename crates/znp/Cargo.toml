@@ -4,7 +4,19 @@ description = "Z-Stack ZNP (MT API) framing and transport"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["serial"]
+serial = ["dep:tokio-serial"]
+
 [dependencies]
 bytes.workspace = true
+futures.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true
+tracing.workspace = true
+# No libudev: port enumeration is not needed and libudev breaks static ARMv6 builds.
+tokio-serial = { version = "5", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
