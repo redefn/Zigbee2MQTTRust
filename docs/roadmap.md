@@ -217,12 +217,22 @@ and amd64) and `deploy/docker-compose.yml`. The image is the static binary on `s
 colour codes; `docker compose stop` saves state and marks the bridge offline. Checked on the real network with
 compose on a PC: web interface, MQTT state and availability, 2.5 MB resident memory (x86_64).
 
-Still to do on the Pi Zero, together with the user:
+Running on the Pi Zero W since 2026-12-03 (`~/z2m-rs`, ARMv6 image from this PR's CI, compose as in
+`deploy/`): coordinator, MQTT and the web interface work; the dimmer was switched from the page with live updates.
+Memory, resident:
 
-1. Back up Z2M's `data/` (it holds the network key; keep it off the repository).
-2. Stop Z2M, keeping it installed for rollback.
-3. Copy `database.db` to `./data` next to the compose file, write `data/config.toml`, `docker compose up -d`.
-4. Measure memory on the Pi (the bridge and `dockerd`) and leave it running for a day.
+| Process | RSS |
+| --- | --- |
+| z2m-rs | 2.3 MB (peak 2.4 MB) |
+| dockerd | 65 MB |
+| containerd | 35 MB |
+| containerd-shim | 12.6 MB |
+| mosquitto | 6.5 MB |
+
+301 MB of 427 MB available. Docker costs about 50 times the bridge itself; `deploy/z2m-rs.service` runs the same
+binary without it if memory gets short. Zigbee2MQTT ran out of memory on this Pi in Docker.
+
+Left: a day of running without attention.
 
 Rollback: `docker compose down`, start Z2M again; z2m-rs writes `database.db` in Z2M's format.
 
