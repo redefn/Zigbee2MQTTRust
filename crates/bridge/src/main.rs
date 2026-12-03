@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use clap::Parser;
-use znp::{mt, Client, Subsystem};
+use znp::af::{Address, IncomingMsg};
+use znp::{mt, Client, FrameType, Subsystem};
 
 /// Wait for the coordinator to report it is running after ZDO_STARTUP_FROM_APP.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -20,6 +21,9 @@ struct Args {
     /// Without it z2m-rs only reads the coordinator state and changes nothing.
     #[arg(long)]
     start: bool,
+    /// Keep running and log every frame devices send to the coordinator, until Ctrl-C.
+    #[arg(long)]
+    listen: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -64,7 +68,8 @@ async fn main() -> anyhow::Result<()> {
         device = mt::device_info(&client).await?;
     }
 
-    if device.device_state == mt::DEV_ZB_COORD {
+    let running = device.device_state == mt::DEV_ZB_COORD;
+    if running {
         let nwk = mt::network_info(&client).await?;
         tracing::info!(
             pan_id = format!("0x{:04x}", nwk.pan_id),
@@ -92,9 +97,70 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    if args.listen {
+        if !running {
+            bail!("--listen needs a running network; add --start");
+        }
+        listen(&client).await?;
+    }
+
     drop(client);
     io_task.await??;
     Ok(())
+}
+
+/// Logs incoming application frames until Ctrl-C or until the connection drops.
+async fn listen(client: &Client) -> anyhow::Result<()> {
+    use tokio::sync::broadcast::error::RecvError;
+    tracing::info!("listening for device frames, Ctrl-C to stop");
+    let mut events = client.subscribe();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    loop {
+        let frame = tokio::select! {
+            result = &mut ctrl_c => {
+                result?;
+                tracing::info!("stopping");
+                return Ok(());
+            }
+            frame = events.recv() => match frame {
+                Ok(frame) => frame,
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "frames dropped, the log could not keep up");
+                    continue;
+                }
+                Err(RecvError::Closed) => bail!("connection to the coordinator closed"),
+            },
+        };
+        match IncomingMsg::parse(&frame) {
+            Some(Ok(msg)) => {
+                let src = match msg.src {
+                    Address::Short(addr) => format!("0x{addr:04x}"),
+                    Address::Ieee(ieee) => ieee.to_string(),
+                };
+                tracing::info!(
+                    src,
+                    endpoint = msg.src_endpoint,
+                    cluster = format!("0x{:04x}", msg.cluster),
+                    lqi = msg.link_quality,
+                    data = hex(&msg.data),
+                    "frame from device"
+                );
+            }
+            Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
+            None if frame.frame_type == FrameType::Areq => tracing::debug!(
+                subsystem = ?frame.subsystem,
+                command = format!("0x{:02x}", frame.command),
+                data = hex(&frame.data),
+                "coordinator event"
+            ),
+            None => {}
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 async fn start_network(client: &Client) -> anyhow::Result<()> {
