@@ -7,6 +7,7 @@ use znp::{mt, Client, Subsystem};
 mod database;
 mod describe;
 mod listen;
+mod permit_join;
 
 /// Wait for the coordinator to report it is running after ZDO_STARTUP_FROM_APP.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,6 +32,11 @@ struct Args {
     /// descriptor, endpoints and clusters. Needs a running network.
     #[arg(long, value_name = "ADDR", value_parser = describe::parse_addr)]
     describe: Option<u16>,
+    /// Let new devices join for this many seconds (1-254), logging them as they
+    /// join; Ctrl-C closes joining early. With --listen, joining is closed when
+    /// listening stops. Needs a running network.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(1..=254))]
+    permit_join: Option<u8>,
     /// Zigbee2MQTT's `database.db`. Lists the known devices at startup; `--listen`
     /// saves announced network address changes to it. Use a copy while z2m-rs is
     /// in development, never the file of a Zigbee2MQTT that still runs.
@@ -127,11 +133,35 @@ async fn main() -> anyhow::Result<()> {
         describe::describe(&client, addr).await?;
     }
 
+    if args.permit_join.is_some() && !running {
+        bail!("--permit-join needs a running network; add --start");
+    }
     if args.listen {
         if !running {
             bail!("--listen needs a running network; add --start");
         }
-        listen::listen(&client, db).await?;
+        // Closes joining when its time is up while listening goes on.
+        let mut closer = None;
+        if let Some(seconds) = args.permit_join {
+            permit_join::open(&client, seconds).await?;
+            let client = client.clone();
+            closer = Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(seconds.into())).await;
+                permit_join::close(&client).await
+            }));
+        }
+        let listened = listen::listen(&client, db).await;
+        if let Some(closer) = closer {
+            if closer.is_finished() {
+                closer.await??;
+            } else {
+                closer.abort();
+                permit_join::close(&client).await?;
+            }
+        }
+        listened?;
+    } else if let Some(seconds) = args.permit_join {
+        permit_join::run(&client, seconds).await?;
     }
 
     drop(client);

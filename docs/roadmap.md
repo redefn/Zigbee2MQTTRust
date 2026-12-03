@@ -73,7 +73,8 @@ permit-join state (0xCB), source route (0xC4).
 ### 2.5 Permit join
 
 - `ZDO_MGMT_PERMIT_JOIN_REQ` (ZDO 0x36) broadcast to 0xFFFC with a duration of 1–254 s; 0 closes it.
-- Watch the permit-join indication (0xCB) to know when it closes.
+- z2m-rs keeps its own timer and sends the close when the time is up. Z-Stack 3.x sends no permit-join indication
+  (0xCB) when joining opens or closes (checked on firmware 20221226), so the coordinator's timer cannot be watched.
 - Phase 2 exposes it as `z2m-rs --permit-join <seconds>`; phase 3 maps it to `bridge/request/permit_join`.
 - Joining is never left open: the duration is always bounded.
 
