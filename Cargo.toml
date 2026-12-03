@@ -17,6 +17,9 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+# preserve_order keeps unknown keys in their original order when database.db is rewritten.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 # Pi Zero (ARMv6, 512 MB RAM): small binary, no unwinding tables.
 [profile.release]
