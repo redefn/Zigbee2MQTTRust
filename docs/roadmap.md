@@ -1,16 +1,22 @@
 # Roadmap
 
 z2m-rs replaces Zigbee2MQTT for one SLZB-06 network on a Raspberry Pi Zero. Phases 0 and 1 are done; this file
-details phases 2 and 3, which together make the MVP: the Tuya two-channel dimmer controlled from Home Assistant.
+details phases 2 and 3, which together make the MVP: the Tuya two-channel dimmer controlled over MQTT and from
+z2m-rs's own web interface.
+
+**Compatibility with Zigbee2MQTT** is kept only where it pays: `database.db` (take over the network without
+re-pairing, and roll back), and device knowledge from zigbee-herdsman-converters (attribute ids, Tuya commands
+and scales, configure steps). State fields, MQTT topics and behaviour are z2m-rs's own and leave out upstream
+quirks. Home Assistant discovery is not planned: the old installation ran with `homeassistant` disabled.
 
 | Phase | Goal | Status |
 | --- | --- | --- |
 | 0 | Workspace, ZNP codec, ARMv6 CI, reference Z2M stack | done (#1) |
 | 1 | Talk to the SLZB-06: probe, resume network, register endpoint 1 | done (#2), verified on hardware (Z-Stack 2.7.1) |
 | 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | next |
-| 3 | Zigbee2MQTT-compatible MQTT API and Home Assistant discovery | after 2 |
+| 3 | MQTT API, daemon, web interface (htmx) | after 2 |
 | 4 | Network formation, coordinator backup and restore | later |
-| 5 | More devices, groups, OTA, network map, optional frontend | later |
+| 5 | More devices, groups, OTA, network map, scenes and automations | later |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
 Network formation is not in phases 2 or 3: the existing network, formed by Zigbee2MQTT, already resumes with
@@ -99,66 +105,64 @@ each step's timeout short.
 
 ### 2.7 Device definitions (`devices`)
 
-- Definition format: fingerprint (model id + manufacturer names), endpoint map (`l1`, `l2`), exposes, and a list
-  of converters, as TOML files compiled into the binary for the MVP.
-- Converter primitives, each with a `from_zigbee` (frame → state fields) and `to_zigbee` (set field → command)
-  side: `on_off`, `level` (0–254 scaling), `tuya_dp` (bool, value, enum, with scaling), `tuya_level`
-  (Level Control 0xF0 / 0xF000, min/max attributes 0xFC03/0xFC04).
-- First definitions: `TS0601_dimmer_2` (EF00 datapoints) and `TS110E_2gang_2` (standard On/Off + Tuya level),
-  ported from zigbee-herdsman-converters (MIT). The real model is confirmed from the interview or Z2M's
-  `database.db`.
-- Behaviour to copy exactly: when `/set` carries both `state: ON` and `brightness`, send only brightness.
+Done for the MVP device, with these decisions:
 
-## Phase 3: Zigbee2MQTT-compatible MQTT API
+- Definitions are Rust data (`crates/devices/src/definitions.rs`) instead of TOML: one device does not justify a
+  parser in the binary. A definition lists features (`TuyaDimmer`, `TuyaBrightnessLimits`, `TuyaSwitchType`,
+  `TuyaPowerOnBehavior`); each owns its state fields, decodes reports and plans set/get requests.
+- State model: every field of a multi-endpoint device carries its channel (`state_l1`, `min_brightness_l2`);
+  keys without a channel go to the first endpoint and come back suffixed. Brightness is 0–254 in both
+  directions. Invalid values are refused, never coerced.
+- `TS110E_2gang_2` only. `TS0601_dimmer_2` (EF00 datapoints) is dropped: `database.db` confirms the device is a
+  TS110E.
+- Verified on the real `_TZ3210_pagajpog`: it acknowledges `moveToLevelTuya` on a channel that is off and stays
+  off, so a brightness is sent after On unless the channel is known to be on.
+- The device sends no report after a command, only after a wall button press, so the planned state is applied
+  once the device acknowledged. CLI: `--device <addr> --set <json>` and `--get <json>`; `--set` reads the on/off
+  state of the touched channels first, since the CLI keeps no state between runs.
 
-Gate: Home Assistant controls both dimmer channels through MQTT discovery exactly as it did with Z2M, the
-comparison script shows identical payloads for the same actions on both implementations, and z2m-rs memory use on
-the Pi Zero is measured and recorded here.
+## Phase 3: MQTT API, daemon and web interface
+
+Gate: both dimmer channels are controlled over MQTT and from the web interface on a phone, a wall button press
+shows up in both within a second, z2m-rs runs as a systemd service on the Pi Zero, and its memory use is
+measured and recorded here.
 
 ### 3.1 Configuration
 
-Read the subset of Z2M's `configuration.yaml` that matters: `mqtt` (server, user, password, `base_topic`,
-client id), `serial.port`, `devices` (friendly names, retain), `homeassistant`, `availability`, `permit_join`.
-Unknown keys are ignored with a warning, so the same file serves both implementations.
+Own TOML file: MQTT (server, user, password, base topic, client id), serial port, database path, device names,
+web listen address. Device names can be imported once from Z2M's `configuration.yaml`.
 
-### 3.2 MQTT client and bridge state
+### 3.2 Daemon and state
 
-- `rumqttc` with QoS 1, reconnect with backoff, and a Last Will of `offline` on `<base_topic>/bridge/state`
-  (JSON `{"state":"online"}`, retained, as current Z2M publishes it).
-- Long-running main loop: z2m-rs becomes a daemon with a systemd unit (`Restart=always`).
+- Long-running main loop with a systemd unit (`Restart=always`): listen, interview new devices, keep each
+  device's state from reports and acknowledged commands, persist it across restarts.
+- One internal channel of state changes feeds both MQTT and the web interface.
 
-### 3.3 Device topics
+### 3.3 MQTT
 
-| Topic | Behaviour |
-| --- | --- |
-| `<base>/<friendly_name>` | state JSON after every change, retained if configured |
-| `<base>/<friendly_name>/set` | JSON fields routed through `to_zigbee` converters, state echoed on success |
-| `<base>/<friendly_name>/get` | reads the attributes behind the requested fields |
-| `<base>/<friendly_name>/availability` | `{"state":"online"}` / `offline` |
+- `rumqttc` with QoS 1, reconnect with backoff, Last Will `offline` on `<base>/bridge/state`.
+- `<base>/<name>`: state JSON after every change (retained). `<base>/<name>/set` and `/get`: the same messages as
+  `--set`/`--get`; errors on `<base>/<name>/error`. `<base>/<name>/availability`: `online`/`offline`.
+- `<base>/bridge/devices` (name, IEEE, model, fields), `<base>/bridge/event` (joined, interviewed, left), and
+  `<base>/bridge/request/permit_join` with an answer on `<base>/bridge/response/permit_join`.
 
-### 3.4 Bridge topics
+### 3.4 Web interface
 
-- `bridge/info`, `bridge/devices` (with `definition.exposes`, which HA and the Z2M frontend read), `bridge/event`
-  (`device_joined`, `device_announce`, `device_interview`, `device_leave`).
-- Requests with responses on `bridge/response/...`: `permit_join`, `device/rename`, `device/remove`,
-  `health_check`.
+- `axum` on the same tokio runtime; HTML rendered on the server with `askama`, updated with htmx. Live state
+  arrives over Server-Sent Events and swaps the changed device tile. htmx and CSS are embedded in the binary: no
+  Node toolchain in the build.
+- Screens from the Claude Design mock-up that need only the bridge: devices list with on/off and brightness
+  (slider sends with `delay:300ms`), device detail with its settings, permit join. Floor plan, scenes and
+  automations move to phase 5; the floor plan editor will be a small plain-JS island.
 
-### 3.5 Home Assistant discovery
+### 3.5 Availability
 
-Publish `homeassistant/light/<ieee>/light_l1/config` and `light_l2` (and `select` entities for power-on behaviour)
-with the same `unique_id`, `object_id`, `brightness_scale: 254` and templates as Z2M, so existing HA entities and
-automations keep their identity after the switch.
+Routers like the dimmer get an active check (read Basic `zclVersion`) every 10 minutes when silent; battery
+devices a passive timeout.
 
-### 3.6 Availability
+### 3.6 Cut-over
 
-Passive timeout for battery devices; active checks (read Basic `zclVersion`) for routers like the dimmer, with
-Z2M's default intervals.
-
-### 3.7 Comparison and cut-over
-
-- Script subscribing to `zigbee2mqtt/#` and `zigbee2mqtt-rs/#` that diffs payloads for the same action.
-- Cut-over checklist: back up Z2M's `data/`, stop Z2M, point z2m-rs at the same `configuration.yaml` and
-  `database.db`, verify HA, keep Z2M installed for rollback.
+Back up Z2M's `data/`, stop Z2M, point z2m-rs at the same `database.db`, keep Z2M installed for rollback.
 
 ## Phase 4: formation, backup and restore
 

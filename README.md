@@ -1,8 +1,8 @@
 # Zigbee2MQTTRust
 
 A lightweight [Zigbee2MQTT](https://www.zigbee2mqtt.io/) replacement written in Rust, built for the Raspberry Pi Zero
-(ARMv6, 512 MB RAM) and the SMLIGHT SLZB-06 coordinator (CC2652P, Z-Stack ZNP, TCP port 6638 or USB). Goal: stay
-compatible with the Zigbee2MQTT MQTT API so Home Assistant does not notice the swap.
+(ARMv6, 512 MB RAM) and the SMLIGHT SLZB-06 coordinator (CC2652P, Z-Stack ZNP, TCP port 6638 or USB). It takes
+over a network formed by Zigbee2MQTT through its `database.db`, and offers its own MQTT API and web interface.
 
 Status: phase 1 done (talks to the coordinator). Phases 2 and 3 are planned in [docs/roadmap.md](docs/roadmap.md). The first target device is a Tuya two-channel dimmer.
 
@@ -13,7 +13,7 @@ Status: phase 1 done (talks to the coordinator). Phases 2 and 3 are planned in [
 | `crates/znp` | Z-Stack MT frames, TCP/serial transport, SREQ/SRSP client, typed startup commands |
 | `crates/zcl` | ZCL frames and clusters, ZDO (phase 2) |
 | `crates/devices` | device definitions and converters (phase 2) |
-| `crates/bridge` | the `z2m-rs` binary: coordinator probe and startup now, Z2M-compatible MQTT API in phase 3 |
+| `crates/bridge` | the `z2m-rs` binary: coordinator probe and startup now, MQTT API and web interface in phase 3 |
 | `tools/znp-tap` | TCP proxy that records ZNP frames between Z2M and the coordinator |
 | `docker/` | reference Zigbee2MQTT + Mosquitto for debugging and comparison |
 
@@ -48,7 +48,14 @@ z2m-rs --coordinator tcp://slzb-06.local:6638 --start --describe 0x1a2b
 # Lets new devices join for 60 seconds (1-254), logging them; Ctrl-C closes joining early.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --permit-join 60
 
-# Reads Zigbee2MQTT's device database; --listen names devices from it and saves their address changes.
+# Set or read state fields of a device in the database (IEEE or network address).
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --database ./database.db \
+  --device 0x1a2b --set '{"state_l1":"ON","brightness_l1":128}'
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --database ./database.db \
+  --device 0x1a2b --get '{"state_l2":"","brightness_l2":""}'
+
+# Reads Zigbee2MQTT's device database; --listen logs the state of supported devices as they report it
+# ({"state_l1":"ON","brightness_l1":128,...}) and saves address changes.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen --database ./database.db
 ```
 

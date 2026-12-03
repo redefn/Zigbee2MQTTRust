@@ -10,6 +10,12 @@ use tokio::time::Instant;
 use znp::af::{Address, Af, DataRequest, IncomingMsg};
 use znp::zdo::Indication;
 
+use devices::{Definition, State};
+use serde_json::Value as Json;
+use zcl::global::GlobalCommand;
+use znp::mt::Eui64;
+
+use crate::control;
 use crate::database::{Database, NwkUpdate};
 use znp::{Client, FrameType};
 
@@ -22,6 +28,7 @@ pub async fn listen(client: &Client, mut db: Option<Database>) -> anyhow::Result
     tracing::info!("listening for device frames, Ctrl-C to stop");
     let af = Af::new(client.clone());
     let mut seen = Duplicates::default();
+    let mut states = HashMap::new();
     let mut events = client.subscribe();
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -58,7 +65,7 @@ pub async fn listen(client: &Client, mut db: Option<Database>) -> anyhow::Result
             None => {}
         }
         match IncomingMsg::parse(&frame) {
-            Some(Ok(msg)) => handle(&af, &mut seen, db.as_ref(), msg),
+            Some(Ok(msg)) => handle(&af, &mut seen, &mut states, db.as_ref(), msg),
             Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
             None if frame.frame_type == FrameType::Areq => tracing::debug!(
                 subsystem = ?frame.subsystem,
@@ -136,7 +143,13 @@ pub fn log_indication(indication: Indication) {
     }
 }
 
-fn handle(af: &Af, seen: &mut Duplicates, db: Option<&Database>, msg: IncomingMsg) {
+fn handle(
+    af: &Af,
+    seen: &mut Duplicates,
+    states: &mut HashMap<Eui64, State>,
+    db: Option<&Database>,
+    msg: IncomingMsg,
+) {
     let (mut src, known) = match msg.src {
         Address::Short(addr) => (
             format!("0x{addr:04x}"),
@@ -186,14 +199,41 @@ fn handle(af: &Af, seen: &mut Duplicates, db: Option<&Database>, msg: IncomingMs
         return;
     }
     match zcl.global_command() {
-        Some(Ok(command)) => tracing::info!(
-            src,
-            endpoint = msg.src_endpoint,
-            cluster = format!("0x{:04x}", msg.cluster),
-            lqi = msg.link_quality,
-            ?command,
-            "frame from device"
-        ),
+        Some(Ok(command)) => {
+            let converted = known.and_then(|device| {
+                let def = control::definition(device)?;
+                let fields = convert(def, msg.src_endpoint, msg.cluster, &command)?;
+                Some((device, def, fields))
+            });
+            if let Some((device, def, fields)) = converted {
+                tracing::debug!(
+                    src,
+                    endpoint = msg.src_endpoint,
+                    ?command,
+                    "frame from device"
+                );
+                // The whole state is logged with the frame's link quality.
+                let state = states.entry(device.ieee_addr).or_default();
+                state.extend(fields.clone());
+                state.insert("linkquality".into(), msg.link_quality.into());
+                tracing::info!(
+                    ieee = %device.ieee_addr,
+                    model = def.model,
+                    changed = %Json::Object(fields),
+                    state = %Json::Object(state.clone()),
+                    "device state"
+                );
+                return;
+            }
+            tracing::info!(
+                src,
+                endpoint = msg.src_endpoint,
+                cluster = format!("0x{:04x}", msg.cluster),
+                lqi = msg.link_quality,
+                ?command,
+                "frame from device"
+            )
+        }
         Some(Err(err)) => {
             tracing::warn!(src, data = hex(&msg.data), %err, "undecodable global command")
         }
@@ -207,6 +247,20 @@ fn handle(af: &Af, seen: &mut Duplicates, db: Option<&Database>, msg: IncomingMs
             "cluster command from device"
         ),
     }
+}
+
+/// State fields from a report or read response, if the definition makes any.
+fn convert(def: &Definition, endpoint: u8, cluster: u16, command: &GlobalCommand) -> Option<State> {
+    let attributes: Vec<(u16, zcl::types::Value)> = match command {
+        GlobalCommand::ReportAttributes(attributes) => attributes.clone(),
+        GlobalCommand::ReadAttributesResponse(records) => records
+            .iter()
+            .filter_map(|r| r.result.clone().ok().map(|v| (r.attribute, v)))
+            .collect(),
+        _ => return None,
+    };
+    let fields = def.from_zigbee(endpoint, cluster, &attributes);
+    (!fields.is_empty()).then_some(fields)
 }
 
 /// Remembers recent (source, cluster, sequence) triples.
