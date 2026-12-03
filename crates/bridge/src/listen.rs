@@ -1,13 +1,16 @@
-//! `--listen`: logs decoded device frames, answers the Default Responses
-//! devices ask for, drops their retransmissions, and with a database
-//! interviews devices that join.
+//! `--listen`, the bridge's long-running mode: answers the Default Responses
+//! devices ask for, drops their retransmissions, keeps device state from
+//! reports, interviews devices that join, and with MQTT configured publishes
+//! state and serves set, get and bridge requests (see [`crate::mqtt`]).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::bail;
+use serde_json::{json, Value as Json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use znp::af::{Address, Af, DataRequest, IncomingMsg};
 use znp::zdo::Indication;
@@ -20,12 +23,18 @@ use crate::config::Config;
 use crate::control;
 use crate::database::{Database, Device, NwkUpdate};
 use crate::interview::Interviewer;
+use crate::mqtt::{Publisher, Request};
 use crate::state::{show, StateStore, SAVE_INTERVAL};
-use znp::{Client, FrameType};
+use crate::zcl_request::ZclClient;
+use znp::{Client, Frame, FrameType};
 
 /// A frame with the same source, cluster and ZCL sequence number within this
 /// window is a retransmission. Tuya devices repeat every 200 ms for about a second.
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(3);
+
+/// State changes are published at most this often per device: a held wall
+/// button reports every ~400 ms, a dimming slider may send faster.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// With a database, announced address changes of known devices are saved to
 /// it, and devices that join and are not in it yet are interviewed and added.
@@ -45,137 +54,399 @@ pub async fn listen(
             tracing::info!(ieee = %device.ieee_addr, state = %show(state), "last known state");
         }
     }
-    let result = run(client, &mut db, coordinator, &mut store, config).await;
-    // Keep what was learnt even when the coordinator connection failed.
-    match store.save_if_changed() {
-        Ok(true) => tracing::info!("device state saved"),
-        Ok(false) => {}
-        Err(err) => tracing::error!("device state not saved: {err:#}"),
-    }
+    let (mqtt, requests) = match &config.mqtt {
+        Some(mqtt) => {
+            let (publisher, requests) = crate::mqtt::start(mqtt)?;
+            (Some(publisher), Some(requests))
+        }
+        None => (None, None),
+    };
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    let mut bridge = Bridge {
+        client: client.clone(),
+        af: Af::new(client.clone()),
+        zcl: ZclClient::new(client.clone()),
+        interviewer: Interviewer::new(client, coordinator),
+        db: &mut db,
+        store: &mut store,
+        config,
+        seen: Duplicates::default(),
+        interviewing: HashSet::new(),
+        mqtt,
+        dirty: HashSet::new(),
+        done: done_tx,
+        permit_join: None,
+    };
+    let result = bridge.run(done_rx, requests).await;
+    bridge.stop().await;
     result
 }
 
-async fn run(
-    client: &Client,
-    db: &mut Option<Database>,
-    coordinator: Eui64,
-    store: &mut StateStore,
-    config: &Config,
-) -> anyhow::Result<()> {
-    let af = Af::new(client.clone());
-    let interviewer = Interviewer::new(client, coordinator);
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(Eui64, anyhow::Result<Device>)>();
-    let mut interviewing = HashSet::new();
-    let mut seen = Duplicates::default();
-    let mut events = client.subscribe();
-    // After a restart or a power cut the kept state may be stale: read it again.
-    let (refreshed_tx, mut refreshed_rx) = mpsc::unbounded_channel::<(Eui64, State)>();
-    if let Some(db) = db.as_ref() {
-        let zcl = crate::zcl_request::ZclClient::new(client.clone());
+/// What a background task reports back to the loop.
+enum Done {
+    Interview(Eui64, anyhow::Result<Box<Device>>),
+    /// Fields read or set; `errors` go to `<device>/error` when the request came over MQTT.
+    Fields {
+        ieee: Eui64,
+        fields: State,
+        errors: Vec<String>,
+        reply: bool,
+    },
+}
+
+struct Bridge<'a> {
+    client: Client,
+    af: Af,
+    zcl: ZclClient,
+    interviewer: Interviewer,
+    db: &'a mut Option<Database>,
+    store: &'a mut StateStore,
+    config: &'a Config,
+    seen: Duplicates,
+    interviewing: HashSet<Eui64>,
+    mqtt: Option<Publisher>,
+    /// Devices whose state changed since it was last published.
+    dirty: HashSet<Eui64>,
+    done: mpsc::UnboundedSender<Done>,
+    /// Closes joining opened over MQTT when its time is up.
+    permit_join: Option<JoinHandle<()>>,
+}
+
+impl Bridge<'_> {
+    async fn run(
+        &mut self,
+        mut done: mpsc::UnboundedReceiver<Done>,
+        mut requests: Option<mpsc::Receiver<Request>>,
+    ) -> anyhow::Result<()> {
+        let mut events = self.client.subscribe();
+        self.refresh_all();
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut save = tokio::time::interval(SAVE_INTERVAL);
+        save.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut publish = tokio::time::interval(PUBLISH_INTERVAL);
+        publish.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                result = &mut ctrl_c => {
+                    result?;
+                    tracing::info!("stopping");
+                    return Ok(());
+                }
+                _ = terminate.recv() => {
+                    tracing::info!("terminated, stopping");
+                    return Ok(());
+                }
+                _ = save.tick() => {
+                    if let Err(err) = self.store.save_if_changed() {
+                        tracing::error!("device state not saved: {err:#}");
+                    }
+                }
+                _ = publish.tick() => self.publish_dirty().await,
+                Some(done) = done.recv() => self.on_done(done).await?,
+                Some(request) = next(&mut requests) => self.on_request(request).await,
+                frame = events.recv() => match frame {
+                    Ok(frame) => self.on_frame(frame).await?,
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "frames dropped, the log could not keep up");
+                    }
+                    Err(RecvError::Closed) => bail!("connection to the coordinator closed"),
+                },
+            }
+        }
+    }
+
+    /// Saves state, closes joining opened over MQTT, marks the bridge offline.
+    async fn stop(&mut self) {
+        // Keep what was learnt even when the coordinator connection failed.
+        match self.store.save_if_changed() {
+            Ok(true) => tracing::info!("device state saved"),
+            Ok(false) => {}
+            Err(err) => tracing::error!("device state not saved: {err:#}"),
+        }
+        if let Some(closer) = self.permit_join.take() {
+            if !closer.is_finished() {
+                closer.abort();
+                if let Err(err) = crate::permit_join::close(&self.client).await {
+                    tracing::warn!("{err:#}");
+                }
+            }
+        }
+        if let Some(mqtt) = self.mqtt.clone() {
+            self.publish_dirty().await;
+            mqtt.stop().await;
+        }
+    }
+
+    /// After a restart or a power cut the kept state may be stale: read it again.
+    fn refresh_all(&self) {
+        let Some(db) = self.db.as_ref() else { return };
         let devices: Vec<_> = db
             .devices()
             .filter_map(|d| Some((d.clone(), control::definition(d)?)))
             .collect();
-        let tx = refreshed_tx.clone();
+        let (zcl, done) = (self.zcl.clone(), self.done.clone());
         tokio::spawn(async move {
             for (device, def) in devices {
-                let state = control::read_all(&zcl, &device, def).await;
-                let _ = tx.send((device.ieee_addr, state));
+                let fields = control::read_all(&zcl, &device, def).await;
+                let _ = done.send(Done::Fields {
+                    ieee: device.ieee_addr,
+                    fields,
+                    errors: vec![],
+                    reply: false,
+                });
             }
         });
     }
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut save = tokio::time::interval(SAVE_INTERVAL);
-    save.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        let frame = tokio::select! {
-            result = &mut ctrl_c => {
-                result?;
-                tracing::info!("stopping");
-                return Ok(());
+
+    /// The device's topic below the base topic: its name, or its IEEE address.
+    fn topic(&self, ieee: Eui64) -> String {
+        self.config
+            .device_name(ieee)
+            .map_or_else(|| ieee.to_string(), str::to_string)
+    }
+
+    fn update(&mut self, ieee: Eui64, fields: &State) -> &State {
+        self.dirty.insert(ieee);
+        self.store.update(ieee, fields)
+    }
+
+    async fn publish_dirty(&mut self) {
+        let Some(mqtt) = self.mqtt.clone() else {
+            self.dirty.clear();
+            return;
+        };
+        for ieee in std::mem::take(&mut self.dirty) {
+            if let Some(state) = self.store.get(ieee) {
+                mqtt.publish_json(&self.topic(ieee), &Json::Object(state.clone()), true)
+                    .await;
             }
-            _ = terminate.recv() => {
-                tracing::info!("terminated, stopping");
-                return Ok(());
-            }
-            Some((ieee, fields)) = refreshed_rx.recv() => {
-                let state = store.update(ieee, &fields);
-                // Each answer was already logged as it arrived.
-                tracing::debug!(
-                    %ieee,
-                    name = config.device_name(ieee).unwrap_or("-"),
-                    state = %show(state),
-                    "device state read"
-                );
-                continue;
-            }
-            _ = save.tick() => {
-                if let Err(err) = store.save_if_changed() {
-                    tracing::error!("device state not saved: {err:#}");
+        }
+    }
+
+    async fn publish_devices(&self) {
+        let Some(mqtt) = &self.mqtt else { return };
+        let devices: Vec<Json> = self
+            .db
+            .iter()
+            .flat_map(|db| db.devices())
+            .filter(|d| d.device_type != crate::database::DeviceType::Coordinator)
+            .map(|d| {
+                let def = control::definition(d);
+                json!({
+                    "ieee_address": d.ieee_addr.to_string(),
+                    "name": self.topic(d.ieee_addr),
+                    "network_address": d.nwk_addr,
+                    "type": d.device_type,
+                    "model_id": d.model_id,
+                    "manufacturer": d.manuf_name,
+                    "interview_completed": d.interview_completed,
+                    "supported": def.is_some(),
+                    "model": def.map(|def| def.model),
+                    "vendor": def.map(|def| def.vendor),
+                    "description": def.map(|def| def.description),
+                    "fields": def.map(|def| {
+                        def.fields().into_iter().map(|(f, _)| f).collect::<Vec<_>>()
+                    }),
+                })
+            })
+            .collect();
+        mqtt.publish_json("bridge/devices", &Json::Array(devices), true)
+            .await;
+    }
+
+    async fn event(&self, kind: &str, data: Json) {
+        if let Some(mqtt) = &self.mqtt {
+            mqtt.publish_json("bridge/event", &json!({"type": kind, "data": data}), false)
+                .await;
+        }
+    }
+
+    async fn on_done(&mut self, done: Done) -> anyhow::Result<()> {
+        match done {
+            Done::Fields {
+                ieee,
+                fields,
+                errors,
+                reply,
+            } => {
+                if !fields.is_empty() {
+                    let state = self.update(ieee, &fields);
+                    tracing::debug!(%ieee, state = %show(state), "device state updated");
                 }
-                continue;
+                if reply && !errors.is_empty() {
+                    if let Some(mqtt) = &self.mqtt {
+                        let topic = format!("{}/error", self.topic(ieee));
+                        mqtt.publish_json(&topic, &json!({"errors": errors}), false)
+                            .await;
+                    }
+                }
             }
-            Some((ieee, result)) = done_rx.recv() => {
-                interviewing.remove(&ieee);
-                match (result, db.as_mut()) {
+            Done::Interview(ieee, result) => {
+                self.interviewing.remove(&ieee);
+                let topic = self.topic(ieee);
+                let data = |status: &str| json!({"ieee_address": ieee.to_string(), "name": topic, "status": status});
+                match (result, self.db.as_mut()) {
                     (Ok(device), Some(db)) => {
-                        let id = db.upsert(device);
+                        let supported = control::definition(&device).is_some();
+                        let id = db.upsert(*device);
                         db.save_if_changed()?;
-                        tracing::info!(%ieee, id, "device added to the database");
+                        tracing::info!(%ieee, id, supported, "device added to the database");
+                        let mut data = data("successful");
+                        data["supported"] = supported.into();
+                        self.event("device_interview", data).await;
+                        self.publish_devices().await;
                     }
                     (Ok(_), None) => {}
-                    (Err(err), _) => tracing::warn!(
-                        %ieee,
-                        "interview failed: {err:#}; it is retried when the device announces itself again"
-                    ),
-                }
-                continue;
-            }
-            frame = events.recv() => match frame {
-                Ok(frame) => frame,
-                Err(RecvError::Lagged(missed)) => {
-                    tracing::warn!(missed, "frames dropped, the log could not keep up");
-                    continue;
-                }
-                Err(RecvError::Closed) => bail!("connection to the coordinator closed"),
-            },
-        };
-        match Indication::parse(&frame) {
-            Some(Ok(indication)) => {
-                if let (Some(db), Indication::DeviceAnnounce { nwk_addr, ieee, .. }) =
-                    (db.as_mut(), &indication)
-                {
-                    track_address(db, *ieee, *nwk_addr)?;
-                }
-                if let (
-                    Some(db),
-                    Indication::DeviceAnnounce { nwk_addr, ieee, .. }
-                    | Indication::TrustCenterDevice { nwk_addr, ieee, .. },
-                ) = (db.as_ref(), &indication)
-                {
-                    let known = db.device(*ieee).is_some_and(|d| d.interview_completed);
-                    if !known && interviewing.insert(*ieee) {
-                        tracing::info!(%ieee, "new device, interviewing");
-                        let (interviewer, done, nwk_addr, ieee) =
-                            (interviewer.clone(), done_tx.clone(), *nwk_addr, *ieee);
-                        tokio::spawn(async move {
-                            let _ = done.send((ieee, interviewer.join(nwk_addr, ieee).await));
-                        });
+                    (Err(err), _) => {
+                        tracing::warn!(
+                            %ieee,
+                            "interview failed: {err:#}; it is retried when the device announces itself again"
+                        );
+                        self.event("device_interview", data("failed")).await;
                     }
                 }
-                log_indication(indication);
-                continue;
             }
+        }
+        Ok(())
+    }
+
+    async fn on_request(&mut self, request: Request) {
+        match request {
+            Request::Connected => {
+                self.publish_devices().await;
+                self.dirty.extend(
+                    self.db
+                        .iter()
+                        .flat_map(|db| db.devices())
+                        .map(|d| d.ieee_addr)
+                        .filter(|ieee| self.store.get(*ieee).is_some()),
+                );
+            }
+            Request::Set { device, payload } => self.device_request(&device, &payload, true).await,
+            Request::Get { device, payload } => self.device_request(&device, &payload, false).await,
+            Request::Bridge { name, payload } => self.bridge_request(&name, &payload).await,
+        }
+    }
+
+    /// `<device>/set` and `<device>/get`: runs in the background; the result
+    /// comes back as [`Done::Fields`].
+    async fn device_request(&mut self, topic: &str, payload: &[u8], set: bool) {
+        let found = self.db.as_ref().and_then(|db| {
+            db.devices()
+                .find(|d| self.topic(d.ieee_addr) == topic)
+                .cloned()
+        });
+        let message = std::str::from_utf8(payload)
+            .map_err(|_| anyhow::anyhow!("payload is not UTF-8"))
+            .and_then(control::parse_message);
+        let (device, def, message) = match (found, message) {
+            (None, _) => {
+                tracing::warn!(topic, "request for an unknown device");
+                return;
+            }
+            (Some(device), Ok(message)) => match control::definition(&device) {
+                Some(def) => (device, def, message),
+                None => {
+                    self.reply_error(topic, "device is not supported").await;
+                    return;
+                }
+            },
+            (Some(_), Err(err)) => {
+                self.reply_error(topic, &format!("{err:#}")).await;
+                return;
+            }
+        };
+        tracing::info!(topic, set, message = %show(&message), "device request");
+        let current = self
+            .store
+            .get(device.ieee_addr)
+            .cloned()
+            .unwrap_or_default();
+        let (zcl, done) = (self.zcl.clone(), self.done.clone());
+        tokio::spawn(async move {
+            let (fields, errors) = if set {
+                control::apply_set(&zcl, &device, def, &message, &current).await
+            } else {
+                control::apply_get(&zcl, &device, def, &message).await
+            };
+            let _ = done.send(Done::Fields {
+                ieee: device.ieee_addr,
+                fields,
+                errors,
+                reply: true,
+            });
+        });
+    }
+
+    async fn reply_error(&self, topic: &str, error: &str) {
+        tracing::warn!(topic, error, "device request refused");
+        if let Some(mqtt) = &self.mqtt {
+            mqtt.publish_json(
+                &format!("{topic}/error"),
+                &json!({"errors": [error]}),
+                false,
+            )
+            .await;
+        }
+    }
+
+    async fn bridge_request(&mut self, name: &str, payload: &[u8]) {
+        let result = match name {
+            "permit_join" => self.permit_join(payload).await,
+            "devices" => {
+                self.publish_devices().await;
+                Ok(Json::Null)
+            }
+            other => Err(format!("unknown request '{other}'")),
+        };
+        if let Some(mqtt) = &self.mqtt {
+            mqtt.response(name, result).await;
+        }
+    }
+
+    /// `{"time": 60}` (1–254 s) opens joining, `{"time": 0}` closes it.
+    async fn permit_join(&mut self, payload: &[u8]) -> Result<Json, String> {
+        let time = serde_json::from_slice::<Json>(payload)
+            .ok()
+            .and_then(|v| v.get("time").and_then(Json::as_u64))
+            .filter(|t| *t <= 254)
+            .ok_or("expected {\"time\": 0-254}")?;
+        if let Some(closer) = self.permit_join.take() {
+            closer.abort();
+        }
+        if time == 0 {
+            crate::permit_join::close(&self.client)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+        } else {
+            crate::permit_join::open(&self.client, time as u8)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            let client = self.client.clone();
+            self.permit_join = Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(time)).await;
+                if let Err(err) = crate::permit_join::close(&client).await {
+                    tracing::warn!("{err:#}");
+                }
+            }));
+        }
+        Ok(json!({"time": time}))
+    }
+
+    async fn on_frame(&mut self, frame: Frame) -> anyhow::Result<()> {
+        match Indication::parse(&frame) {
+            Some(Ok(indication)) => return self.on_indication(indication).await,
             Some(Err(err)) => {
                 tracing::warn!(%err, "unparseable ZDO indication");
-                continue;
+                return Ok(());
             }
             None => {}
         }
         match IncomingMsg::parse(&frame) {
-            Some(Ok(msg)) => handle(&af, &mut seen, store, db.as_ref(), config, msg),
+            Some(Ok(msg)) => self.on_message(msg),
             Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
             None if frame.frame_type == FrameType::Areq => tracing::debug!(
                 subsystem = ?frame.subsystem,
@@ -185,6 +456,161 @@ async fn run(
             ),
             None => {}
         }
+        Ok(())
+    }
+
+    async fn on_indication(&mut self, indication: Indication) -> anyhow::Result<()> {
+        if let (Some(db), Indication::DeviceAnnounce { nwk_addr, ieee, .. }) =
+            (self.db.as_mut(), &indication)
+        {
+            track_address(db, *ieee, *nwk_addr)?;
+        }
+        match &indication {
+            Indication::DeviceAnnounce { nwk_addr, ieee, .. }
+            | Indication::TrustCenterDevice { nwk_addr, ieee, .. } => {
+                let known = self
+                    .db
+                    .as_ref()
+                    .map(|db| db.device(*ieee).is_some_and(|d| d.interview_completed));
+                // Without a database there is nowhere to keep the result.
+                if known == Some(false) && self.interviewing.insert(*ieee) {
+                    tracing::info!(%ieee, "new device, interviewing");
+                    let data = json!({"ieee_address": ieee.to_string()});
+                    self.event("device_joined", data).await;
+                    let (interviewer, done, nwk_addr, ieee) = (
+                        self.interviewer.clone(),
+                        self.done.clone(),
+                        *nwk_addr,
+                        *ieee,
+                    );
+                    tokio::spawn(async move {
+                        let result = interviewer.join(nwk_addr, ieee).await.map(Box::new);
+                        let _ = done.send(Done::Interview(ieee, result));
+                    });
+                }
+            }
+            Indication::Leave { ieee, rejoin, .. } => {
+                let data = json!({"ieee_address": ieee.to_string(), "name": self.topic(*ieee), "rejoin": rejoin});
+                self.event("device_leave", data).await;
+            }
+            _ => {}
+        }
+        log_indication(indication);
+        Ok(())
+    }
+
+    fn on_message(&mut self, msg: IncomingMsg) {
+        let known = match msg.src {
+            Address::Short(addr) => self.db.as_ref().and_then(|db| db.device_by_nwk(addr)),
+            Address::Ieee(ieee) => self.db.as_ref().and_then(|db| db.device(ieee)),
+        }
+        .cloned();
+        let mut src = match msg.src {
+            Address::Short(addr) => format!("0x{addr:04x}"),
+            Address::Ieee(ieee) => ieee.to_string(),
+        };
+        if let Some(model) = known.as_ref().and_then(|d| d.model_id.as_deref()) {
+            src = format!("{src} ({model})");
+        }
+        let zcl = match zcl::Frame::parse(&msg.data) {
+            Ok(zcl) => zcl,
+            Err(err) => {
+                tracing::warn!(src, cluster = format!("0x{:04x}", msg.cluster), data = hex(&msg.data), %err, "not a ZCL frame");
+                return;
+            }
+        };
+
+        // Answer every copy: a retransmission means our earlier answer was lost.
+        if let (Some(reply), Address::Short(dst_addr)) = (zcl.default_response(), msg.src) {
+            let req = DataRequest {
+                dst_addr,
+                dst_endpoint: msg.src_endpoint,
+                src_endpoint: msg.dst_endpoint,
+                cluster: msg.cluster,
+                data: reply.encode(),
+            };
+            let af = self.af.clone();
+            tokio::spawn(async move {
+                if let Err(err) = af.send(&req).await {
+                    tracing::warn!(dst = format!("0x{dst_addr:04x}"), %err, "default response not delivered");
+                }
+            });
+        }
+
+        let Address::Short(addr) = msg.src else {
+            tracing::info!(
+                src,
+                cluster = format!("0x{:04x}", msg.cluster),
+                data = hex(&msg.data),
+                "frame from device"
+            );
+            return;
+        };
+        if self
+            .seen
+            .is_duplicate(addr, msg.cluster, zcl.header.seq, Instant::now())
+        {
+            tracing::debug!(src, seq = zcl.header.seq, "retransmission dropped");
+            return;
+        }
+        match zcl.global_command() {
+            Some(Ok(command)) => {
+                let converted = known.as_ref().and_then(|device| {
+                    let def = control::definition(device)?;
+                    let fields = convert(def, msg.src_endpoint, msg.cluster, &command)?;
+                    Some((device.ieee_addr, def, fields))
+                });
+                if let Some((ieee, def, fields)) = converted {
+                    tracing::debug!(
+                        src,
+                        endpoint = msg.src_endpoint,
+                        ?command,
+                        "frame from device"
+                    );
+                    let mut update = fields.clone();
+                    update.insert("linkquality".into(), msg.link_quality.into());
+                    let name = self.config.device_name(ieee).unwrap_or("-");
+                    let state = show(self.update(ieee, &update));
+                    tracing::info!(
+                        %ieee,
+                        name,
+                        model = def.model,
+                        changed = %show(&fields),
+                        state,
+                        "device state"
+                    );
+                    return;
+                }
+                tracing::info!(
+                    src,
+                    endpoint = msg.src_endpoint,
+                    cluster = format!("0x{:04x}", msg.cluster),
+                    lqi = msg.link_quality,
+                    ?command,
+                    "frame from device"
+                )
+            }
+            Some(Err(err)) => {
+                tracing::warn!(src, data = hex(&msg.data), %err, "undecodable global command")
+            }
+            None => tracing::info!(
+                src,
+                endpoint = msg.src_endpoint,
+                cluster = format!("0x{:04x}", msg.cluster),
+                lqi = msg.link_quality,
+                command = format!("0x{:02x}", zcl.header.command),
+                payload = hex(&zcl.payload),
+                "cluster command from device"
+            ),
+        }
+    }
+}
+
+/// The next request, or never without MQTT.
+async fn next(requests: &mut Option<mpsc::Receiver<Request>>) -> Option<Request> {
+    match requests {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -250,113 +676,6 @@ pub fn log_indication(indication: Indication) {
         Indication::SourceRoute { dst_addr, relays } => {
             tracing::debug!(dst = format!("0x{dst_addr:04x}"), ?relays, "source route")
         }
-    }
-}
-
-fn handle(
-    af: &Af,
-    seen: &mut Duplicates,
-    store: &mut StateStore,
-    db: Option<&Database>,
-    config: &Config,
-    msg: IncomingMsg,
-) {
-    let (mut src, known) = match msg.src {
-        Address::Short(addr) => (
-            format!("0x{addr:04x}"),
-            db.and_then(|db| db.device_by_nwk(addr)),
-        ),
-        Address::Ieee(ieee) => (ieee.to_string(), db.and_then(|db| db.device(ieee))),
-    };
-    if let Some(model) = known.and_then(|d| d.model_id.as_deref()) {
-        src = format!("{src} ({model})");
-    }
-    let zcl = match zcl::Frame::parse(&msg.data) {
-        Ok(zcl) => zcl,
-        Err(err) => {
-            tracing::warn!(src, cluster = format!("0x{:04x}", msg.cluster), data = hex(&msg.data), %err, "not a ZCL frame");
-            return;
-        }
-    };
-
-    // Answer every copy: a retransmission means our earlier answer was lost.
-    if let (Some(reply), Address::Short(dst_addr)) = (zcl.default_response(), msg.src) {
-        let req = DataRequest {
-            dst_addr,
-            dst_endpoint: msg.src_endpoint,
-            src_endpoint: msg.dst_endpoint,
-            cluster: msg.cluster,
-            data: reply.encode(),
-        };
-        let af = af.clone();
-        tokio::spawn(async move {
-            if let Err(err) = af.send(&req).await {
-                tracing::warn!(dst = format!("0x{dst_addr:04x}"), %err, "default response not delivered");
-            }
-        });
-    }
-
-    let Address::Short(addr) = msg.src else {
-        tracing::info!(
-            src,
-            cluster = format!("0x{:04x}", msg.cluster),
-            data = hex(&msg.data),
-            "frame from device"
-        );
-        return;
-    };
-    if seen.is_duplicate(addr, msg.cluster, zcl.header.seq, Instant::now()) {
-        tracing::debug!(src, seq = zcl.header.seq, "retransmission dropped");
-        return;
-    }
-    match zcl.global_command() {
-        Some(Ok(command)) => {
-            let converted = known.and_then(|device| {
-                let def = control::definition(device)?;
-                let fields = convert(def, msg.src_endpoint, msg.cluster, &command)?;
-                Some((device, def, fields))
-            });
-            if let Some((device, def, fields)) = converted {
-                tracing::debug!(
-                    src,
-                    endpoint = msg.src_endpoint,
-                    ?command,
-                    "frame from device"
-                );
-                let mut update = fields.clone();
-                update.insert("linkquality".into(), msg.link_quality.into());
-                let state = store.update(device.ieee_addr, &update);
-                tracing::info!(
-                    ieee = %device.ieee_addr,
-                    name = config.device_name(device.ieee_addr).unwrap_or("-"),
-                    model = def.model,
-                    changed = %show(&fields),
-                    state = %show(state),
-                    "device state"
-                );
-                return;
-            }
-            tracing::info!(
-                src,
-                endpoint = msg.src_endpoint,
-                cluster = format!("0x{:04x}", msg.cluster),
-                lqi = msg.link_quality,
-                ?command,
-                "frame from device"
-            )
-        }
-        Some(Err(err)) => {
-            tracing::warn!(src, data = hex(&msg.data), %err, "undecodable global command")
-        }
-        None => tracing::info!(
-            src,
-            endpoint = msg.src_endpoint,
-            cluster = format!("0x{:04x}", msg.cluster),
-            lqi = msg.link_quality,
-            command = format!("0x{:02x}", zcl.header.command),
-            payload = hex(&zcl.payload),
-            "cluster command from device"
-        ),
     }
 }
 

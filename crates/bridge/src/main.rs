@@ -10,6 +10,7 @@ mod database;
 mod describe;
 mod interview;
 mod listen;
+mod mqtt;
 mod permit_join;
 mod state;
 mod zcl_request;

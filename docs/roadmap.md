@@ -153,16 +153,27 @@ Done for what exists so far:
   once a minute and on Ctrl-C/SIGTERM, never for a link quality change alone, to spare the SD card.
 - At start every field of every supported device is read, since the kept state may be stale after a power cut.
   Checked on hardware: state restored, re-read, saved on SIGTERM, database untouched.
-- Still to come with 3.3: one internal channel of state changes feeding MQTT and the web interface, and applying
-  acknowledged `/set` commands to the kept state.
+- With 3.3, acknowledged `/set` commands update the kept state too, and every change marks the device for
+  publishing; the web interface will read the same state.
 
 ### 3.3 MQTT
 
-- `rumqttc` with QoS 1, reconnect with backoff, Last Will `offline` on `<base>/bridge/state`.
-- `<base>/<name>`: state JSON after every change (retained). `<base>/<name>/set` and `/get`: the same messages as
-  `--set`/`--get`; errors on `<base>/<name>/error`. `<base>/<name>/availability`: `online`/`offline`.
-- `<base>/bridge/devices` (name, IEEE, model, fields), `<base>/bridge/event` (joined, interviewed, left), and
-  `<base>/bridge/request/permit_join` with an answer on `<base>/bridge/response/permit_join`.
+Done (availability moves to 3.5). With `[mqtt]` in the configuration, `--listen` connects with `rumqttc` (QoS 1,
+reconnect every 5 s, Last Will `{"state":"offline"}` on `<base>/bridge/state`, `online` on every connect,
+`offline` on stop). Topics are documented in `crates/bridge/src/mqtt.rs`:
+
+- `<base>/<name>`: the device's state, retained, coalesced to at most one message per 250 ms per device.
+- `<base>/<name>/set` and `/get`: the same messages as `--set`/`--get`, run in the background against the kept
+  state; failures go to `<base>/<name>/error` as `{"errors":[...]}`.
+- `<base>/bridge/devices` (retained: IEEE, name, model, supported, fields), `<base>/bridge/event`
+  (`device_joined`, `device_interview`, `device_leave`), `<base>/bridge/request/permit_join` (`{"time":0-254}`)
+  and `bridge/request/devices`, answered on `<base>/bridge/response/<name>`.
+
+Checked against the real dimmer through a local Mosquitto: set, get, refused values, unknown fields per
+channel, permit join, offline on SIGTERM. The device keeps a level slightly below the one sent: brightness 253
+reads back as 252 and 254 as 253.
+
+The broker on the Pi Zero listens on localhost only, which is enough once z2m-rs runs there.
 
 ### 3.4 Web interface
 
