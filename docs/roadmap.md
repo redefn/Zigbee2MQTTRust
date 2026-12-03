@@ -200,8 +200,15 @@ network).
 
 ### 3.5 Availability
 
-Routers like the dimmer get an active check (read Basic `zclVersion`) every 10 minutes when silent; battery
-devices a passive timeout.
+Done (`crates/bridge/src/availability.rs`). Any frame from a device marks it online. Routers silent for 10 minutes
+get a read of Basic `zclVersion`, tried twice; no answer marks them offline. End devices go offline after 25 hours
+without a frame, since they sleep and cannot be asked. Both times are set in `[availability]`
+(`active_timeout` in minutes, `passive_timeout` in hours). Checked on the dimmer with a 1-minute timeout: it
+answered the read and stayed online; the TS110E also reports Basic attributes every few minutes on its own, so
+with the default timeout it is rarely asked. Changes are published retained on
+`<base>/<name>/availability` (and again on every MQTT connect); the web interface greys out offline tiles and
+shows availability with the time since the last frame in the device panel. Not stored in `database.db`
+(`lastSeen` stays as Zigbee2MQTT left it), to spare the SD card.
 
 ### 3.6 Cut-over
 

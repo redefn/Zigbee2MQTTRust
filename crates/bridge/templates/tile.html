@@ -1,4 +1,4 @@
-<div class="tile{% if on == Some(true) %} is-on{% endif %}" id="{{ id }}">
+<div class="tile{% if on == Some(true) && !offline %} is-on{% endif %}{% if offline %} is-offline{% endif %}" id="{{ id }}">
   <div class="tile-top">
     {% if let Some(field) = toggle_field %}
     <button type="button" class="tile-icon" aria-pressed="{% if on == Some(true) %}true{% else %}false{% endif %}" aria-label="Włącz lub wyłącz: {{ label }}"

@@ -21,6 +21,11 @@ server = "mqtt://localhost:1883"
 [web]
 listen = "0.0.0.0:8080"
 
+# When devices count as unreachable (published on <name>/availability).
+# [availability]
+# active_timeout = 10   # minutes of silence before a router is asked
+# passive_timeout = 25  # hours of silence before a battery device is offline
+
 # Names used in logs, MQTT topics and the web interface; the IEEE address otherwise.
 [devices."0xa4c1380123456789"]
 name = "Living room dimmer"

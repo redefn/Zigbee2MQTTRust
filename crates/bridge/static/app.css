@@ -43,6 +43,8 @@ body.offline .summary::after { content: " · brak połączenia z mostkiem"; colo
 .tile-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .tile-icon { width: 48px; height: 48px; padding: 0; border: 0; border-radius: 24px; background: #2A2E35; color: #AEB6C0; display: flex; align-items: center; justify-content: center; transition: background .2s, color .2s; }
 .tile.is-on .tile-icon { background: var(--accent); color: var(--on-accent); }
+.tile.is-offline { opacity: .55; }
+.tile.is-offline .tile-state { color: var(--danger); }
 .tile-icon.is-muted { background: #1B2633; color: #9CC4F4; }
 .tile-big { font-family: var(--head); font-size: 18px; font-weight: 600; }
 .tile-open { min-height: 44px; border: 0; background: transparent; text-align: left; padding: 0; display: flex; align-items: center; gap: 6px; }

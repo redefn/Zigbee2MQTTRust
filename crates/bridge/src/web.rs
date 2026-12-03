@@ -44,6 +44,8 @@ pub struct DeviceView {
     /// Channel labels from the configuration.
     pub labels: BTreeMap<String, String>,
     pub state: State,
+    pub available: Option<bool>,
+    pub last_seen: Option<tokio::time::Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +81,22 @@ impl Shared {
         if let Some(d) = devices.iter_mut().find(|d| d.ieee == ieee) {
             d.state = state.clone();
             let _ = self.changes.send(Change::Device(ieee));
+        }
+    }
+
+    pub fn set_available(&self, ieee: Eui64, online: bool) {
+        let mut devices = self.devices.write().unwrap();
+        if let Some(d) = devices.iter_mut().find(|d| d.ieee == ieee) {
+            d.available = Some(online);
+            let _ = self.changes.send(Change::Device(ieee));
+        }
+    }
+
+    /// Records a frame from the device; shown when the page is next drawn.
+    pub fn seen(&self, ieee: Eui64, at: tokio::time::Instant) {
+        let mut devices = self.devices.write().unwrap();
+        if let Some(d) = devices.iter_mut().find(|d| d.ieee == ieee) {
+            d.last_seen = Some(at);
         }
     }
 
@@ -172,6 +190,7 @@ struct Tile {
     on: Option<bool>,
     big: String,
     state_text: String,
+    offline: bool,
 }
 
 fn tiles(d: &DeviceView) -> Vec<Tile> {
@@ -186,7 +205,9 @@ fn tiles(d: &DeviceView) -> Vec<Tile> {
                 .get(&format!("brightness{}", ch.suffix))
                 .and_then(Json::as_u64)
                 .map(percent);
+            let offline = d.available == Some(false);
             let (big, state_text) = match (d.def, on, pct) {
+                _ if offline => (String::new(), "Niedostępne".into()),
                 (None, _, _) => (
                     String::new(),
                     format!("Nieobsługiwane · {}", d.model_id.as_deref().unwrap_or("?")),
@@ -205,6 +226,7 @@ fn tiles(d: &DeviceView) -> Vec<Tile> {
                 on,
                 big,
                 state_text,
+                offline,
             }
         })
         .collect()
@@ -304,6 +326,7 @@ struct Sheet {
     device_name: String,
     model: String,
     ieee: String,
+    availability: String,
 }
 
 #[derive(Template)]
@@ -410,9 +433,23 @@ async fn sheet(
         body: sheet_body(d, &ch),
         subtitle: d.room.clone().unwrap_or_else(|| NO_ROOM.into()),
         device_name: d.name.clone(),
+        availability: availability_text(d),
         model,
         ieee: d.ieee.to_string(),
     })
+}
+
+/// "Dostępne · teraz", "Niedostępne · 12 min temu", "Nieznana".
+fn availability_text(d: &DeviceView) -> String {
+    let state = match d.available {
+        Some(true) => "Dostępne",
+        Some(false) => "Niedostępne",
+        None => "Nieznana",
+    };
+    match d.last_seen {
+        Some(at) => format!("{state} · {}", crate::availability::ago(at.elapsed())),
+        None => state.into(),
+    }
 }
 
 /// Form values become JSON: integers as numbers, the rest as strings.
