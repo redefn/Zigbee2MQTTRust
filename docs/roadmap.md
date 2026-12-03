@@ -121,7 +121,10 @@ Done for the MVP device, with these decisions:
 - Verified on the real `_TZ3210_pagajpog`: it acknowledges `moveToLevelTuya` on a channel that is off and stays
   off, so a brightness is sent after On unless the channel is known to be on.
 - The device sends no report after a command, only after a wall button press, so the planned state is applied
-  once the device acknowledged. CLI: `--device <addr> --set <json>` and `--get <json>`; `--set` reads the on/off
+  once the device acknowledged. Wall buttons report On/Off at once and, while held, the Tuya level every ~410 ms
+  on both channels without any Level Control reporting configured (checked with `--listen`): reports alone keep
+  the state current. The dimming range seen is `min_brightness` to 253 (the device tops out at level ~997/1000).
+  Phase 3 should coalesce these bursts before publishing. CLI: `--device <addr> --set <json>` and `--get <json>`; `--set` reads the on/off
   state of the touched channels first, since the CLI keeps no state between runs.
 
 ## Phase 3: MQTT API, daemon and web interface
