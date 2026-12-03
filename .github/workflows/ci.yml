@@ -17,19 +17,73 @@ jobs:
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo test --workspace
 
-  pi-zero:
-    # Raspberry Pi Zero / Zero W are ARMv6; armv7 builds die with "Illegal instruction".
+  binaries:
+    # Static (musl) binaries. Raspberry Pi Zero / Zero W are ARMv6; armv7 builds
+    # die there with "Illegal instruction".
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: arm-unknown-linux-musleabihf
+            platform: armv6
+          - target: aarch64-unknown-linux-musl
+            platform: arm64
+          - target: x86_64-unknown-linux-musl
+            platform: amd64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: arm-unknown-linux-musleabihf
+          targets: ${{ matrix.target }}
       - run: cargo install cross --locked
-      - run: cross build --release --target arm-unknown-linux-musleabihf --workspace
+      - run: cross build --release --target ${{ matrix.target }} --workspace
       - uses: actions/upload-artifact@v4
         with:
-          name: pi-zero-armv6
+          name: z2m-rs-${{ matrix.platform }}
           path: |
-            target/arm-unknown-linux-musleabihf/release/z2m-rs
-            target/arm-unknown-linux-musleabihf/release/znp-tap
+            target/${{ matrix.target }}/release/z2m-rs
+            target/${{ matrix.target }}/release/znp-tap
+
+  image:
+    # ghcr.io/<owner>/<repo>: built on every run, pushed from main only.
+    needs: [test, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: z2m-rs-*
+          path: artifacts
+      - name: Lay out dist/<platform>/z2m-rs
+        run: |
+          for platform in armv6 arm64 amd64; do
+            mkdir -p dist/$platform
+            install -m 755 artifacts/z2m-rs-$platform/z2m-rs dist/$platform/z2m-rs
+          done
+      - uses: docker/setup-buildx-action@v3
+      # Image names must be lower case.
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+      - if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # No RUN steps in the Dockerfile, so no emulation is needed.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v6
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

@@ -212,7 +212,19 @@ shows availability with the time since the last frame in the device panel. Not s
 
 ### 3.6 Cut-over
 
-Back up Z2M's `data/`, stop Z2M, point z2m-rs at the same `database.db`, keep Z2M installed for rollback.
+Packaging done: a Docker image (`Dockerfile`, published by CI to `ghcr.io/redefn/zigbee2mqttrust` for ARMv6, arm64
+and amd64) and `deploy/docker-compose.yml`. The image is the static binary on `scratch`, 3.8 MB; logs have no
+colour codes; `docker compose stop` saves state and marks the bridge offline. Checked on the real network with
+compose on a PC: web interface, MQTT state and availability, 2.5 MB resident memory (x86_64).
+
+Still to do on the Pi Zero, together with the user:
+
+1. Back up Z2M's `data/` (it holds the network key; keep it off the repository).
+2. Stop Z2M, keeping it installed for rollback.
+3. Copy `database.db` to `./data` next to the compose file, write `data/config.toml`, `docker compose up -d`.
+4. Measure memory on the Pi (the bridge and `dockerd`) and leave it running for a day.
+
+Rollback: `docker compose down`, start Z2M again; z2m-rs writes `database.db` in Z2M's format.
 
 ## Phase 4: formation, backup and restore
 

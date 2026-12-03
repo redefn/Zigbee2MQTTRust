@@ -22,6 +22,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(
+    name = "z2m-rs",
     version,
     about = "Zigbee bridge for Z-Stack coordinators, using Zigbee2MQTT's device database"
 )]
@@ -78,6 +79,8 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
+        // No colour codes in `docker logs` and journald.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
     let args = Args::parse();
     let config = match &args.config {
