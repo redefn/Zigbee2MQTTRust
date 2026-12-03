@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use clap::Parser;
-use znp::af::{Address, IncomingMsg};
-use znp::{mt, Client, FrameType, Subsystem};
+use znp::{mt, Client, Subsystem};
+
+mod describe;
+mod listen;
 
 /// Wait for the coordinator to report it is running after ZDO_STARTUP_FROM_APP.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -14,7 +16,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
     about = "Zigbee2MQTT-compatible bridge for Z-Stack coordinators"
 )]
 struct Args {
-    /// `tcp://<slzb-06-ip>:6638` or a serial device such as /dev/ttyUSB0.
+    /// `tcp://slzb-06.local:6638` (mDNS name or IP) or a serial device such as /dev/ttyUSB0.
     #[arg(long, env = "Z2M_COORDINATOR")]
     coordinator: String,
     /// Start the network stored in the adapter and register endpoint 1.
@@ -24,6 +26,10 @@ struct Args {
     /// Keep running and log every frame devices send to the coordinator, until Ctrl-C.
     #[arg(long)]
     listen: bool,
+    /// Ask the device with this network address (e.g. 0x1a2b) for its node
+    /// descriptor, endpoints and clusters. Needs a running network.
+    #[arg(long, value_name = "ADDR", value_parser = describe::parse_addr)]
+    describe: Option<u16>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -97,70 +103,23 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    if args.describe.is_some() && !running {
+        bail!("--describe needs a running network; add --start");
+    }
+    if let Some(addr) = args.describe {
+        describe::describe(&client, addr).await?;
+    }
+
     if args.listen {
         if !running {
             bail!("--listen needs a running network; add --start");
         }
-        listen(&client).await?;
+        listen::listen(&client).await?;
     }
 
     drop(client);
     io_task.await??;
     Ok(())
-}
-
-/// Logs incoming application frames until Ctrl-C or until the connection drops.
-async fn listen(client: &Client) -> anyhow::Result<()> {
-    use tokio::sync::broadcast::error::RecvError;
-    tracing::info!("listening for device frames, Ctrl-C to stop");
-    let mut events = client.subscribe();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
-    loop {
-        let frame = tokio::select! {
-            result = &mut ctrl_c => {
-                result?;
-                tracing::info!("stopping");
-                return Ok(());
-            }
-            frame = events.recv() => match frame {
-                Ok(frame) => frame,
-                Err(RecvError::Lagged(missed)) => {
-                    tracing::warn!(missed, "frames dropped, the log could not keep up");
-                    continue;
-                }
-                Err(RecvError::Closed) => bail!("connection to the coordinator closed"),
-            },
-        };
-        match IncomingMsg::parse(&frame) {
-            Some(Ok(msg)) => {
-                let src = match msg.src {
-                    Address::Short(addr) => format!("0x{addr:04x}"),
-                    Address::Ieee(ieee) => ieee.to_string(),
-                };
-                tracing::info!(
-                    src,
-                    endpoint = msg.src_endpoint,
-                    cluster = format!("0x{:04x}", msg.cluster),
-                    lqi = msg.link_quality,
-                    data = hex(&msg.data),
-                    "frame from device"
-                );
-            }
-            Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
-            None if frame.frame_type == FrameType::Areq => tracing::debug!(
-                subsystem = ?frame.subsystem,
-                command = format!("0x{:02x}", frame.command),
-                data = hex(&frame.data),
-                "coordinator event"
-            ),
-            None => {}
-        }
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 async fn start_network(client: &Client) -> anyhow::Result<()> {

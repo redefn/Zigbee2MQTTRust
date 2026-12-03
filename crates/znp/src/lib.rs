@@ -10,7 +10,9 @@ use tokio_util::codec::{Decoder, Encoder};
 pub mod af;
 pub mod client;
 pub mod mt;
+mod queue;
 pub mod transport;
+pub mod zdo;
 
 pub use client::Client;
 
@@ -118,6 +120,8 @@ pub enum Error {
         command: u8,
         status: u8,
     },
+    #[error("invalid argument: {0}")]
+    Invalid(&'static str),
     #[error("malformed {what} payload: {len} bytes")]
     Malformed { what: &'static str, len: usize },
     #[error(

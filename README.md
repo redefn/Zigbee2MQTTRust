@@ -34,14 +34,28 @@ Stop Zigbee2MQTT first: the SLZB-06 serves one TCP client at a time.
 
 ```sh
 # Read-only: prints firmware, IEEE address, PAN ID, extended PAN ID and channel. Changes nothing.
-z2m-rs --coordinator tcp://<slzb-ip>:6638
+z2m-rs --coordinator tcp://slzb-06.local:6638
 
 # Resumes the network stored in the adapter and registers endpoint 1.
-z2m-rs --coordinator tcp://<slzb-ip>:6638 --start
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start
+
+# Logs device frames and network events (joins, announces, leaves) until Ctrl-C, answering Default Responses.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen
+
+# Asks one device for its node descriptor, endpoints and clusters. Changes nothing on the device.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --describe 0x1a2b
 ```
 
 `--start` refuses to run on an adapter without a commissioned network: z2m-rs cannot form a network yet, so form it
-with Zigbee2MQTT first. Set `RUST_LOG=znp=trace` to see every frame. USB adapters take a device path instead,
+with Zigbee2MQTT first.
+
+`slzb-06.local` is the adapter's mDNS name. It survives DHCP handing the adapter a new address, which an IP in the
+config does not. The name is resolved by the system resolver, so the host needs mDNS support: Raspberry Pi OS ships
+it (avahi with `libnss-mdns`); elsewhere install `libnss-mdns`. In Docker, `.local` names resolve only with
+`--network host` and `libnss-mdns` in the image, so use the IP there. A DHCP reservation for the adapter on the
+router is a good fallback either way.
+
+Set `RUST_LOG=znp=trace` to see every frame. USB adapters take a device path instead,
 e.g. `--coordinator /dev/ttyUSB0`.
 
 ## Reference Zigbee2MQTT and frame capture
@@ -50,7 +64,7 @@ The SLZB-06 usually accepts only one TCP client at a time, so run Z2M and `z2m-r
 Back up `database.db` and the coordinator before every switch.
 
 ```sh
-cargo run -p znp-tap -- --upstream <slzb-ip>:6638 --out capture.log
+cargo run -p znp-tap -- --upstream slzb-06.local:6638 --out capture.log
 mkdir -p docker/z2m/data && cp docker/z2m/configuration.example.yaml docker/z2m/data/configuration.yaml
 docker compose -f docker/docker-compose.yml up
 ```

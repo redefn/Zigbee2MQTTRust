@@ -1,7 +1,7 @@
 //! Sits between Zigbee2MQTT and the coordinator, forwards bytes unchanged and
 //! records every ZNP frame (direction, time, raw hex) to a log file.
 //!
-//! Example: `znp-tap --listen 0.0.0.0:6638 --upstream 192.168.1.50:6638 --out capture.log`
+//! Example: `znp-tap --listen 0.0.0.0:6638 --upstream slzb-06.local:6638 --out capture.log`
 //! and point Z2M at `tcp://<this-host>:6638`.
 
 use std::sync::Arc;

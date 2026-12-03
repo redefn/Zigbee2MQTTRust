@@ -13,7 +13,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 /// Z-Stack's default UART speed.
 pub const SERIAL_BAUD: u32 = 115_200;
 
-/// `tcp://192.168.1.50:6638` or a serial device such as `/dev/ttyUSB0`.
+/// `tcp://slzb-06.local:6638` (host name or IP) or a serial device such as `/dev/ttyUSB0`.
 pub async fn connect(address: &str) -> Result<Box<dyn Io>, Error> {
     if let Some(host) = address.strip_prefix("tcp://") {
         let stream = TcpStream::connect(host).await?;

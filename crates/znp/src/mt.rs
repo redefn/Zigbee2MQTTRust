@@ -17,10 +17,29 @@ pub mod util {
 }
 
 pub mod zdo {
+    pub const NODE_DESC_REQ: u8 = 0x02;
+    pub const SIMPLE_DESC_REQ: u8 = 0x04;
+    pub const ACTIVE_EP_REQ: u8 = 0x05;
+    pub const BIND_REQ: u8 = 0x21;
+    pub const UNBIND_REQ: u8 = 0x22;
+    pub const MGMT_LEAVE_REQ: u8 = 0x34;
+    pub const MGMT_PERMIT_JOIN_REQ: u8 = 0x36;
     pub const STARTUP_FROM_APP: u8 = 0x40;
     pub const EXT_ROUTE_DISC: u8 = 0x45;
     pub const EXT_NWK_INFO: u8 = 0x50;
+    pub const NODE_DESC_RSP: u8 = 0x82;
+    pub const SIMPLE_DESC_RSP: u8 = 0x84;
+    pub const ACTIVE_EP_RSP: u8 = 0x85;
+    pub const BIND_RSP: u8 = 0xA1;
+    pub const UNBIND_RSP: u8 = 0xA2;
+    pub const MGMT_LEAVE_RSP: u8 = 0xB4;
+    pub const MGMT_PERMIT_JOIN_RSP: u8 = 0xB6;
     pub const STATE_CHANGE_IND: u8 = 0xC0;
+    pub const END_DEVICE_ANNCE_IND: u8 = 0xC1;
+    pub const SRC_RTG_IND: u8 = 0xC4;
+    pub const LEAVE_IND: u8 = 0xC9;
+    pub const TC_DEV_IND: u8 = 0xCA;
+    pub const PERMIT_JOIN_IND: u8 = 0xCB;
 }
 
 pub mod af {

@@ -1,6 +1,8 @@
 [package]
 name = "zcl"
+description = "Zigbee Cluster Library frames, data types and clusters"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
+thiserror.workspace = true

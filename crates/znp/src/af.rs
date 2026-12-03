@@ -6,15 +6,13 @@
 //! `AF_DATA_CONFIRM` AREQ carrying the same transaction id once the frame was
 //! delivered to the next hop, or failed.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
-
-use crate::client::wait_for;
+use crate::client::wait_for_areq;
 use crate::mt::{af, zdo, Eui64, Reader};
+use crate::queue::DeviceQueues;
 use crate::{Client, Error, Frame, FrameType, Subsystem, MAX_DATA_LEN};
 
 /// Default radius, as zigbee-herdsman uses.
@@ -199,7 +197,7 @@ fn parse_incoming_ext(data: &[u8]) -> Result<IncomingMsg, Error> {
 pub struct Af {
     client: Client,
     transid: Arc<AtomicU8>,
-    queues: Arc<std::sync::Mutex<HashMap<u16, Arc<Mutex<()>>>>>,
+    queues: DeviceQueues,
     confirm_timeout: Duration,
 }
 
@@ -221,8 +219,7 @@ impl Af {
     /// Sends `req` and waits for its delivery confirmation. After a route
     /// failure it asks the coordinator to discover a route and retries once.
     pub async fn send(&self, req: &DataRequest) -> Result<(), Error> {
-        let queue = self.queue(req.dst_addr);
-        let _turn = queue.lock().await;
+        let _turn = self.queues.turn(req.dst_addr).await;
         match self.send_once(req).await {
             Err(Error::Status { status, .. }) if is_route_failure(status) => {
                 tracing::debug!(
@@ -257,21 +254,14 @@ impl Af {
                 status: accepted,
             });
         }
-        let confirm = wait_for(&mut events, self.confirm_timeout, |f| {
-            f.frame_type == FrameType::Areq
-                && f.subsystem == Subsystem::Af
-                && f.command == af::DATA_CONFIRM
-                && f.data.get(2) == Some(&transid)
-        })
-        .await
-        .map_err(|err| match err {
-            Error::EventTimeout { timeout_ms } => Error::Timeout {
-                subsystem: Subsystem::Af,
-                command: af::DATA_CONFIRM,
-                timeout_ms,
-            },
-            other => other,
-        })?;
+        let confirm = wait_for_areq(
+            &mut events,
+            self.confirm_timeout,
+            Subsystem::Af,
+            af::DATA_CONFIRM,
+            |data| data.get(2) == Some(&transid),
+        )
+        .await?;
         match confirm.data[0] {
             status::SUCCESS => Ok(()),
             status => Err(Error::Status {
@@ -280,11 +270,6 @@ impl Af {
                 status,
             }),
         }
-    }
-
-    fn queue(&self, addr: u16) -> Arc<Mutex<()>> {
-        let mut queues = self.queues.lock().unwrap();
-        queues.entry(addr).or_default().clone()
     }
 }
 
