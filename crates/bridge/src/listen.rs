@@ -1,11 +1,13 @@
 //! `--listen`: logs decoded device frames, answers the Default Responses
-//! devices ask for, and drops their retransmissions.
+//! devices ask for, drops their retransmissions, and with a database
+//! interviews devices that join.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::bail;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use znp::af::{Address, Af, DataRequest, IncomingMsg};
 use znp::zdo::Indication;
@@ -16,17 +18,27 @@ use zcl::global::GlobalCommand;
 use znp::mt::Eui64;
 
 use crate::control;
-use crate::database::{Database, NwkUpdate};
+use crate::database::{Database, Device, NwkUpdate};
+use crate::interview::Interviewer;
 use znp::{Client, FrameType};
 
 /// A frame with the same source, cluster and ZCL sequence number within this
 /// window is a retransmission. Tuya devices repeat every 200 ms for about a second.
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(3);
 
-/// With a database, announced address changes of known devices are saved to it.
-pub async fn listen(client: &Client, mut db: Option<Database>) -> anyhow::Result<()> {
+/// With a database, announced address changes of known devices are saved to
+/// it, and devices that join and are not in it yet are interviewed and added.
+/// `coordinator` is the adapter's IEEE address, the target of binds.
+pub async fn listen(
+    client: &Client,
+    mut db: Option<Database>,
+    coordinator: Eui64,
+) -> anyhow::Result<()> {
     tracing::info!("listening for device frames, Ctrl-C to stop");
     let af = Af::new(client.clone());
+    let interviewer = Interviewer::new(client, coordinator);
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(Eui64, anyhow::Result<Device>)>();
+    let mut interviewing = HashSet::new();
     let mut seen = Duplicates::default();
     let mut states = HashMap::new();
     let mut events = client.subscribe();
@@ -38,6 +50,22 @@ pub async fn listen(client: &Client, mut db: Option<Database>) -> anyhow::Result
                 result?;
                 tracing::info!("stopping");
                 return Ok(());
+            }
+            Some((ieee, result)) = done_rx.recv() => {
+                interviewing.remove(&ieee);
+                match (result, db.as_mut()) {
+                    (Ok(device), Some(db)) => {
+                        let id = db.upsert(device);
+                        db.save_if_changed()?;
+                        tracing::info!(%ieee, id, "device added to the database");
+                    }
+                    (Ok(_), None) => {}
+                    (Err(err), _) => tracing::warn!(
+                        %ieee,
+                        "interview failed: {err:#}; it is retried when the device announces itself again"
+                    ),
+                }
+                continue;
             }
             frame = events.recv() => match frame {
                 Ok(frame) => frame,
@@ -54,6 +82,22 @@ pub async fn listen(client: &Client, mut db: Option<Database>) -> anyhow::Result
                     (db.as_mut(), &indication)
                 {
                     track_address(db, *ieee, *nwk_addr)?;
+                }
+                if let (
+                    Some(db),
+                    Indication::DeviceAnnounce { nwk_addr, ieee, .. }
+                    | Indication::TrustCenterDevice { nwk_addr, ieee, .. },
+                ) = (db.as_ref(), &indication)
+                {
+                    let known = db.device(*ieee).is_some_and(|d| d.interview_completed);
+                    if !known && interviewing.insert(*ieee) {
+                        tracing::info!(%ieee, "new device, interviewing");
+                        let (interviewer, done, nwk_addr, ieee) =
+                            (interviewer.clone(), done_tx.clone(), *nwk_addr, *ieee);
+                        tokio::spawn(async move {
+                            let _ = done.send((ieee, interviewer.join(nwk_addr, ieee).await));
+                        });
+                    }
                 }
                 log_indication(indication);
                 continue;

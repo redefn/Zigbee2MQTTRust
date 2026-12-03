@@ -7,6 +7,7 @@ use znp::{mt, Client, Subsystem};
 mod control;
 mod database;
 mod describe;
+mod interview;
 mod listen;
 mod permit_join;
 mod zcl_request;
@@ -17,7 +18,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Parser)]
 #[command(
     version,
-    about = "Zigbee2MQTT-compatible bridge for Z-Stack coordinators"
+    about = "Zigbee bridge for Z-Stack coordinators, using Zigbee2MQTT's device database"
 )]
 struct Args {
     /// `tcp://slzb-06.local:6638` (mDNS name or IP) or a serial device such as /dev/ttyUSB0.
@@ -42,6 +43,10 @@ struct Args {
     /// Device for --set and --get: IEEE address (0x and 16 hex digits) or network address.
     #[arg(long, value_name = "ADDR", requires = "database")]
     device: Option<String>,
+    /// Interviews a device from the database again and shows what differs from
+    /// its record; changes nothing.
+    #[arg(long, value_name = "ADDR", requires = "database")]
+    interview: Option<String>,
     /// Send a Zigbee2MQTT `/set` message to --device, e.g. '{"state_l1":"ON","brightness_l1":128}'.
     #[arg(long, value_name = "JSON", requires = "device")]
     set: Option<String>,
@@ -157,6 +162,13 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if let (Some(text), Some(db)) = (&args.interview, &db) {
+        if !running {
+            bail!("--interview needs a running network; add --start");
+        }
+        interview::compare(&client, db, device.ieee, text).await?;
+    }
+
     if args.permit_join.is_some() && !running {
         bail!("--permit-join needs a running network; add --start");
     }
@@ -174,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
                 permit_join::close(&client).await
             }));
         }
-        let listened = listen::listen(&client, db).await;
+        let listened = listen::listen(&client, db, device.ieee).await;
         if let Some(closer) = closer {
             if closer.is_finished() {
                 closer.await??;

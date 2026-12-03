@@ -187,6 +187,35 @@ impl Database {
         NwkUpdate::Changed { old }
     }
 
+    /// Stores an interviewed device: replaces the record with the same IEEE
+    /// address, keeping its id, or appends it with the next free id.
+    /// Returns the id.
+    pub fn upsert(&mut self, mut device: Device) -> u64 {
+        let existing = self.records.iter_mut().find_map(|record| match record {
+            Record::Device(d) if d.ieee_addr == device.ieee_addr => Some(d),
+            _ => None,
+        });
+        self.changed = true;
+        if let Some(existing) = existing {
+            device.id = existing.id;
+            **existing = device;
+            return existing.id;
+        }
+        // Groups share the id sequence with devices.
+        let max = self
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Device(d) => Some(d.id),
+                Record::Other(o) => o.get("id").and_then(Value::as_u64),
+            })
+            .max();
+        device.id = max.map_or(1, |m| m + 1);
+        let id = device.id;
+        self.records.push(Record::Device(Box::new(device)));
+        id
+    }
+
     /// Writes the file if anything changed since it was read or last saved:
     /// to `<path>.tmp` first, then renamed over it, so a crash or power loss
     /// leaves either the old or the new file, never half of one.
@@ -341,6 +370,29 @@ mod tests {
         );
         let reloaded = Database::load(db.path()).unwrap();
         assert_eq!(reloaded.device(ieee).unwrap().nwk_addr, 0x1234);
+    }
+
+    #[test]
+    fn upsert_appends_with_next_id_or_replaces_keeping_id() {
+        let (_dir, mut db) = load_fixture();
+        let mut new = db.device(DIMMER.parse().unwrap()).unwrap().clone();
+        new.ieee_addr = "0xa4c1380000000001".parse().unwrap();
+        new.nwk_addr = 0x3c4d;
+        // The group holds id 3.
+        assert_eq!(db.upsert(new.clone()), 4);
+        assert_eq!(db.device(new.ieee_addr).unwrap().id, 4);
+
+        let mut changed = db.device(DIMMER.parse().unwrap()).unwrap().clone();
+        changed.id = 99;
+        changed.model_id = Some("other".into());
+        assert_eq!(db.upsert(changed), 2);
+        let stored = db.device(DIMMER.parse().unwrap()).unwrap();
+        assert_eq!((stored.id, stored.model_id.as_deref()), (2, Some("other")));
+        assert_eq!(db.devices().count(), 3);
+        assert!(db.save_if_changed().unwrap());
+
+        let mut empty = Database::load(_dir.path().join("empty.db")).unwrap();
+        assert_eq!(empty.upsert(new), 1);
     }
 
     #[test]

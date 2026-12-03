@@ -86,22 +86,25 @@ permit-join state (0xCB), source route (0xC4).
 
 ### 2.6 Interview and configure
 
-On a trust-center indication or device announce for an unknown IEEE address:
+Done. With `--listen --database`, a trust-center indication or announce from a device that is not in the database
+(or whose interview never completed) starts an interview in the background:
 
-1. Node descriptor: device type (router, end device), manufacturer code, power source.
-2. Active endpoints.
-3. Simple descriptor for each endpoint: profile, device id, input and output clusters.
-4. Read Basic attributes from the first endpoint that has the Basic cluster: `modelId`, `manufacturerName`,
-   `powerSource`, `zclVersion`, `appVersion`. Tuya devices need this read (the "magic packet") before they report.
-5. Match `(modelId, manufacturerName)` against device definitions. Unknown devices are saved as
-   `supported: false` so they can still be listed.
-6. Configure: run the definition's binds and reporting setup (for TS110E: bind On/Off and Level Control to the
-   coordinator, configure On/Off reporting).
-7. Save to the database and mark the interview successful; on failure retry up to 3 times, then keep the
-   partial data and mark it failed, as Z2M does.
+1. Node descriptor (device type, manufacturer code), active endpoints (endpoint 0 dropped, sorted), simple
+   descriptor of each endpoint. Each step is tried 3 times, 2 s apart.
+2. Basic from the first endpoint that has it: `modelId` and `manufacturerName` in one read (required, retried),
+   then `powerSource`, `zclVersion`, `appVersion`, `stackVersion`, `hwVersion`, `dateCode`, `swBuildId` in a
+   second one (optional).
+3. Definition match; then its configure steps. TS110E: Tuya magic packet (Basic read), bind On/Off and Level
+   Control of endpoint 1 to the coordinator, On/Off reporting 0–3600 s. Binds and reporting are recorded in the
+   endpoint as Zigbee2MQTT records them, and `meta.configured` once all steps succeeded.
+4. The record goes into `database.db` (next free id). A failed interview is logged and not stored; the next
+   announce retries it. A failed configure is logged and the device stored without `meta.configured`.
 
-Sleepy end devices may only answer within seconds of joining, so the interview starts immediately and keeps
-each step's timeout short.
+`--interview <addr>` repeats steps 1–2 for a device in the database and logs what differs from its record,
+changing nothing. On the real dimmer the result matches the record Zigbee2MQTT wrote.
+
+Not done: unknown devices are stored but nothing marks them unsupported (phase 3 lists them as such); the
+configure of already known devices is not re-run when a definition's `configure_key` changes.
 
 ### 2.7 Device definitions (`devices`)
 
