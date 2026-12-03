@@ -67,6 +67,8 @@ permit-join state (0xCB), source route (0xC4).
 - Write atomically (temp file + rename) and only after a change. Never touch Z2M's copy in place during
   development: work on a copy until phase 3 is verified.
 - Track network address changes from device announces.
+- `lastSeen` is not updated yet: writing it on every frame would rewrite the file constantly. It comes with
+  availability (3.6), saved periodically.
 
 ### 2.5 Permit join
 

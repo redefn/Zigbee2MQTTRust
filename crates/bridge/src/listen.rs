@@ -9,13 +9,16 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 use znp::af::{Address, Af, DataRequest, IncomingMsg};
 use znp::zdo::Indication;
+
+use crate::database::{Database, NwkUpdate};
 use znp::{Client, FrameType};
 
 /// A frame with the same source, cluster and ZCL sequence number within this
 /// window is a retransmission. Tuya devices repeat every 200 ms for about a second.
 const DUPLICATE_WINDOW: Duration = Duration::from_secs(3);
 
-pub async fn listen(client: &Client) -> anyhow::Result<()> {
+/// With a database, announced address changes of known devices are saved to it.
+pub async fn listen(client: &Client, mut db: Option<Database>) -> anyhow::Result<()> {
     tracing::info!("listening for device frames, Ctrl-C to stop");
     let af = Af::new(client.clone());
     let mut seen = Duplicates::default();
@@ -40,6 +43,11 @@ pub async fn listen(client: &Client) -> anyhow::Result<()> {
         };
         match Indication::parse(&frame) {
             Some(Ok(indication)) => {
+                if let (Some(db), Indication::DeviceAnnounce { nwk_addr, ieee, .. }) =
+                    (db.as_mut(), &indication)
+                {
+                    track_address(db, *ieee, *nwk_addr)?;
+                }
                 log_indication(indication);
                 continue;
             }
@@ -50,7 +58,7 @@ pub async fn listen(client: &Client) -> anyhow::Result<()> {
             None => {}
         }
         match IncomingMsg::parse(&frame) {
-            Some(Ok(msg)) => handle(&af, &mut seen, msg),
+            Some(Ok(msg)) => handle(&af, &mut seen, db.as_ref(), msg),
             Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
             None if frame.frame_type == FrameType::Areq => tracing::debug!(
                 subsystem = ?frame.subsystem,
@@ -61,6 +69,27 @@ pub async fn listen(client: &Client) -> anyhow::Result<()> {
             None => {}
         }
     }
+}
+
+/// Devices get a new network address when they rejoin; frames from them only
+/// carry the new one, so it must be saved before they can be recognised.
+fn track_address(db: &mut Database, ieee: znp::mt::Eui64, nwk_addr: u16) -> anyhow::Result<()> {
+    match db.set_nwk_addr(ieee, nwk_addr) {
+        NwkUpdate::UnknownDevice => {
+            tracing::info!(%ieee, "announced device is not in the database")
+        }
+        NwkUpdate::Unchanged => {}
+        NwkUpdate::Changed { old } => {
+            db.save_if_changed()?;
+            tracing::info!(
+                %ieee,
+                old = format!("0x{old:04x}"),
+                new = format!("0x{nwk_addr:04x}"),
+                "network address changed, database saved"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn log_indication(indication: Indication) {
@@ -107,11 +136,17 @@ fn log_indication(indication: Indication) {
     }
 }
 
-fn handle(af: &Af, seen: &mut Duplicates, msg: IncomingMsg) {
-    let src = match msg.src {
-        Address::Short(addr) => format!("0x{addr:04x}"),
-        Address::Ieee(ieee) => ieee.to_string(),
+fn handle(af: &Af, seen: &mut Duplicates, db: Option<&Database>, msg: IncomingMsg) {
+    let (mut src, known) = match msg.src {
+        Address::Short(addr) => (
+            format!("0x{addr:04x}"),
+            db.and_then(|db| db.device_by_nwk(addr)),
+        ),
+        Address::Ieee(ieee) => (ieee.to_string(), db.and_then(|db| db.device(ieee))),
     };
+    if let Some(model) = known.and_then(|d| d.model_id.as_deref()) {
+        src = format!("{src} ({model})");
+    }
     let zcl = match zcl::Frame::parse(&msg.data) {
         Ok(zcl) => zcl,
         Err(err) => {

@@ -4,6 +4,7 @@ use anyhow::{bail, Context};
 use clap::Parser;
 use znp::{mt, Client, Subsystem};
 
+mod database;
 mod describe;
 mod listen;
 
@@ -30,6 +31,11 @@ struct Args {
     /// descriptor, endpoints and clusters. Needs a running network.
     #[arg(long, value_name = "ADDR", value_parser = describe::parse_addr)]
     describe: Option<u16>,
+    /// Zigbee2MQTT's `database.db`. Lists the known devices at startup; `--listen`
+    /// saves announced network address changes to it. Use a copy while z2m-rs is
+    /// in development, never the file of a Zigbee2MQTT that still runs.
+    #[arg(long, value_name = "PATH", env = "Z2M_DATABASE")]
+    database: Option<std::path::PathBuf>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -41,6 +47,17 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), coordinator = %args.coordinator, "z2m-rs starting");
+
+    let db = args
+        .database
+        .as_ref()
+        .map(|path| {
+            database::Database::load(path).with_context(|| format!("loading {}", path.display()))
+        })
+        .transpose()?;
+    if let Some(db) = &db {
+        log_devices(db);
+    }
 
     let io = znp::transport::connect(&args.coordinator)
         .await
@@ -114,12 +131,31 @@ async fn main() -> anyhow::Result<()> {
         if !running {
             bail!("--listen needs a running network; add --start");
         }
-        listen::listen(&client).await?;
+        listen::listen(&client, db).await?;
     }
 
     drop(client);
     io_task.await??;
     Ok(())
+}
+
+fn log_devices(db: &database::Database) {
+    let devices: Vec<_> = db
+        .devices()
+        .filter(|d| d.device_type != database::DeviceType::Coordinator)
+        .collect();
+    tracing::info!(path = %db.path().display(), devices = devices.len(), "database loaded");
+    for device in devices {
+        tracing::info!(
+            ieee = %device.ieee_addr,
+            nwk_addr = format!("0x{:04x}", device.nwk_addr),
+            kind = ?device.device_type,
+            model = device.model_id.as_deref().unwrap_or("?"),
+            manufacturer = device.manuf_name.as_deref().unwrap_or("?"),
+            interviewed = device.interview_completed,
+            "known device"
+        );
+    }
 }
 
 async fn start_network(client: &Client) -> anyhow::Result<()> {

@@ -44,7 +44,13 @@ z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen
 
 # Asks one device for its node descriptor, endpoints and clusters. Changes nothing on the device.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --describe 0x1a2b
+
+# Reads Zigbee2MQTT's device database; --listen names devices from it and saves their address changes.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen --database ./database.db
 ```
+
+`--database` takes Zigbee2MQTT's `database.db` and writes it back in the same format (unchanged records stay byte
+for byte identical), so the network can go back to Zigbee2MQTT. Point it at a copy while z2m-rs is in development.
 
 `--start` refuses to run on an adapter without a commissioned network: z2m-rs cannot form a network yet, so form it
 with Zigbee2MQTT first.

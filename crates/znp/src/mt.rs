@@ -95,7 +95,7 @@ pub struct NetworkInfo {
 }
 
 /// 64-bit IEEE address as sent on the wire (little-endian).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Eui64(pub [u8; 8]);
 
 impl std::fmt::Display for Eui64 {
@@ -103,6 +103,21 @@ impl std::fmt::Display for Eui64 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("0x")?;
         self.0.iter().rev().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl std::str::FromStr for Eui64 {
+    type Err = Error;
+
+    /// Parses the Zigbee2MQTT form, `0x` and 16 hex digits.
+    fn from_str(text: &str) -> Result<Self, Error> {
+        let digits = text
+            .strip_prefix("0x")
+            .filter(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(Error::Invalid("IEEE address must be 0x and 16 hex digits"))?;
+        let value = u64::from_str_radix(digits, 16)
+            .map_err(|_| Error::Invalid("IEEE address must be 0x and 16 hex digits"))?;
+        Ok(Self(value.to_le_bytes()))
     }
 }
 
@@ -308,6 +323,21 @@ mod tests {
         assert_eq!(info.pan_id, 0x1a62);
         assert_eq!(info.channel, 11);
         assert_eq!(info.ext_pan_id.to_string(), "0xdddddddddddddddd");
+    }
+
+    #[test]
+    fn ieee_address_round_trips_through_text() {
+        let ieee: Eui64 = "0xa4c1380123456789".parse().unwrap();
+        assert_eq!(ieee.0, [0x89, 0x67, 0x45, 0x23, 0x01, 0x38, 0xc1, 0xa4]);
+        assert_eq!(ieee.to_string(), "0xa4c1380123456789");
+        for bad in [
+            "a4c1380123456789",
+            "0xa4c13801234567",
+            "0xa4c138012345678g",
+            "0x+4c1380123456789",
+        ] {
+            assert!(bad.parse::<Eui64>().is_err(), "{bad}");
+        }
     }
 
     #[test]
