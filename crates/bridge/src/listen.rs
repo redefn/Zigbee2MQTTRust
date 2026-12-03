@@ -92,7 +92,7 @@ fn track_address(db: &mut Database, ieee: znp::mt::Eui64, nwk_addr: u16) -> anyh
     Ok(())
 }
 
-fn log_indication(indication: Indication) {
+pub fn log_indication(indication: Indication) {
     match indication {
         Indication::DeviceAnnounce {
             nwk_addr,

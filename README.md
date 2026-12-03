@@ -45,6 +45,9 @@ z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen
 # Asks one device for its node descriptor, endpoints and clusters. Changes nothing on the device.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --describe 0x1a2b
 
+# Lets new devices join for 60 seconds (1-254), logging them; Ctrl-C closes joining early.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --permit-join 60
+
 # Reads Zigbee2MQTT's device database; --listen names devices from it and saves their address changes.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen --database ./database.db
 ```
