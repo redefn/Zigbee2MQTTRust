@@ -15,7 +15,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
     about = "Zigbee2MQTT-compatible bridge for Z-Stack coordinators"
 )]
 struct Args {
-    /// `tcp://<slzb-06-ip>:6638` or a serial device such as /dev/ttyUSB0.
+    /// `tcp://slzb-06.local:6638` (mDNS name or IP) or a serial device such as /dev/ttyUSB0.
     #[arg(long, env = "Z2M_COORDINATOR")]
     coordinator: String,
     /// Start the network stored in the adapter and register endpoint 1.

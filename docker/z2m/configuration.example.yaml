@@ -5,8 +5,8 @@ mqtt:
   base_topic: zigbee2mqtt
   server: mqtt://mosquitto:1883
 serial:
-  # Through znp-tap running on the host (`znp-tap --upstream <slzb-ip>:6638`).
-  # Without the tap use tcp://<slzb-ip>:6638 directly.
+  # Through znp-tap running on the host (`znp-tap --upstream slzb-06.local:6638`).
+  # Without the tap use tcp://<slzb-ip>:6638 directly: .local names do not resolve inside the container.
   port: tcp://host.docker.internal:6638
   adapter: zstack
 frontend:
