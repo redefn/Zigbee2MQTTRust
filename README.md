@@ -86,7 +86,7 @@ mosquitto_pub -t 'z2m-rs/Living room dimmer/set' -m '{"state_l1":"ON","brightnes
 mosquitto_pub -t 'z2m-rs/bridge/request/permit_join' -m '{"time":60}'
 ```
 
-Errors come back on `<name>/error`; `bridge/devices`, `bridge/event` and `bridge/state` describe the bridge. All
+Availability is on `<name>/availability`; errors come back on `<name>/error`; `bridge/devices`, `bridge/event` and `bridge/state` describe the bridge. All
 topics are listed in `crates/bridge/src/mqtt.rs`.
 
 ## Web interface

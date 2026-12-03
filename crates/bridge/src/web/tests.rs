@@ -15,6 +15,8 @@ fn dimmer(state: Json) -> DeviceView {
         model_id: Some("TS110E".into()),
         labels: BTreeMap::from([("l1".to_string(), "Lampa sufitowa".to_string())]),
         state: state.as_object().unwrap().clone(),
+        available: None,
+        last_seen: None,
     }
 }
 
@@ -198,4 +200,22 @@ async fn serves_assets() {
         asset(Path("../Cargo.toml".into())).await.status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[test]
+fn offline_devices_say_so() {
+    let mut d = dimmer(json!({"state_l1": "ON", "brightness_l1": 254}));
+    d.available = Some(false);
+    d.last_seen = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(720));
+    let tile = &tiles(&d)[0];
+    assert_eq!(tile.state_text, "Niedostępne");
+    let html = tile.render().unwrap();
+    assert!(
+        html.contains("is-offline") && !html.contains("is-on"),
+        "{html}"
+    );
+    assert_eq!(availability_text(&d), "Niedostępne · 12 min temu");
+    d.available = None;
+    d.last_seen = None;
+    assert_eq!(availability_text(&d), "Nieznana");
 }

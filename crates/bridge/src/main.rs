@@ -4,6 +4,7 @@ use anyhow::{bail, Context};
 use clap::Parser;
 use znp::{mt, Client, Subsystem};
 
+mod availability;
 mod config;
 mod control;
 mod database;

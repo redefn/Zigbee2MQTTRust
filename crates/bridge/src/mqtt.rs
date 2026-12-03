@@ -14,6 +14,7 @@
 //! | `<device>` | out, retained | the device's state |
 //! | `<device>/set`, `<device>/get` | in | fields to set, fields to read |
 //! | `<device>/error` | out | why a set or get failed |
+//! | `<device>/availability` | out, retained | `{"state":"online"}` or `offline` |
 //!
 //! `<device>` is the configured name, or the IEEE address.
 

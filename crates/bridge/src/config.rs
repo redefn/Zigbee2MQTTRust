@@ -40,6 +40,8 @@ pub struct Config {
     pub state: Option<PathBuf>,
     pub mqtt: Option<Mqtt>,
     pub web: Option<Web>,
+    #[serde(default)]
+    pub availability: Availability,
     /// Per device, keyed by IEEE address (`0x` and 16 hex digits).
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceConfig>,
@@ -62,6 +64,25 @@ pub struct Mqtt {
 #[serde(deny_unknown_fields)]
 pub struct Web {
     pub listen: SocketAddr,
+}
+
+/// When devices count as unreachable.
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Availability {
+    /// Minutes of silence before a router is asked whether it is there.
+    pub active_timeout: u64,
+    /// Hours of silence before an end device counts as gone.
+    pub passive_timeout: u64,
+}
+
+impl Default for Availability {
+    fn default() -> Self {
+        Self {
+            active_timeout: 10,
+            passive_timeout: 25,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq)]

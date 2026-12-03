@@ -19,6 +19,7 @@ use devices::{Definition, State};
 use zcl::global::GlobalCommand;
 use znp::mt::Eui64;
 
+use crate::availability::{self, Availability, Kind};
 use crate::config::Config;
 use crate::control;
 use crate::database::{Database, Device, NwkUpdate};
@@ -81,10 +82,12 @@ pub async fn listen(
         interviewing: HashSet::new(),
         mqtt,
         web,
+        availability: Availability::new(&config.availability),
         dirty: HashSet::new(),
         done: done_tx,
         permit_join: None,
     };
+    bridge.track_devices();
     bridge.web_devices();
     let result = bridge.run(done_rx, requests).await;
     bridge.stop().await;
@@ -101,6 +104,11 @@ enum Done {
         errors: Vec<String>,
         reply: bool,
     },
+    /// Whether a router answered an availability check.
+    Check {
+        ieee: Eui64,
+        answered: bool,
+    },
 }
 
 struct Bridge<'a> {
@@ -115,6 +123,7 @@ struct Bridge<'a> {
     interviewing: HashSet<Eui64>,
     mqtt: Option<Publisher>,
     web: Option<std::sync::Arc<crate::web::Shared>>,
+    availability: Availability,
     /// Devices whose state changed since it was last published.
     dirty: HashSet<Eui64>,
     done: mpsc::UnboundedSender<Done>,
@@ -136,6 +145,10 @@ impl Bridge<'_> {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut save = tokio::time::interval(SAVE_INTERVAL);
         save.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The start-up reads already show which devices answer.
+        let mut check =
+            tokio::time::interval_at(Instant::now() + availability::TICK, availability::TICK);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut publish = tokio::time::interval(PUBLISH_INTERVAL);
         publish.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -155,6 +168,7 @@ impl Bridge<'_> {
                     }
                 }
                 _ = publish.tick() => self.publish_dirty().await,
+                _ = check.tick() => self.check_availability().await,
                 Some(done) = done.recv() => self.on_done(done).await?,
                 Some(request) = requests.recv() => self.on_request(request).await,
                 frame = events.recv() => match frame {
@@ -256,6 +270,8 @@ impl Bridge<'_> {
                     model_id: d.model_id.clone(),
                     labels: config.map(|c| c.channels.clone()).unwrap_or_default(),
                     state: self.store.get(d.ieee_addr).cloned().unwrap_or_default(),
+                    available: self.availability.online(d.ieee_addr),
+                    last_seen: self.availability.last_seen(d.ieee_addr),
                 }
             })
             .collect();
@@ -323,6 +339,12 @@ impl Bridge<'_> {
                     }
                 }
             }
+            Done::Check { ieee, answered } => {
+                tracing::debug!(%ieee, answered, "availability check");
+                if let Some(online) = self.availability.checked(ieee, answered, Instant::now()) {
+                    self.announce(ieee, online).await;
+                }
+            }
             Done::Interview(ieee, result) => {
                 self.interviewing.remove(&ieee);
                 let topic = self.topic(ieee);
@@ -337,6 +359,7 @@ impl Bridge<'_> {
                         data["supported"] = supported.into();
                         self.event("device_interview", data).await;
                         self.publish_devices().await;
+                        self.track_devices();
                         self.web_devices();
                     }
                     (Ok(_), None) => {}
@@ -357,6 +380,15 @@ impl Bridge<'_> {
         match request {
             Request::Connected => {
                 self.publish_devices().await;
+                let known: Vec<(Eui64, bool)> = self
+                    .db
+                    .iter()
+                    .flat_map(|db| db.devices())
+                    .filter_map(|d| Some((d.ieee_addr, self.availability.online(d.ieee_addr)?)))
+                    .collect();
+                for (ieee, online) in known {
+                    self.publish_availability(ieee, online).await;
+                }
                 self.dirty.extend(
                     self.db
                         .iter()
@@ -489,7 +521,17 @@ impl Bridge<'_> {
             None => {}
         }
         match IncomingMsg::parse(&frame) {
-            Some(Ok(msg)) => self.on_message(msg),
+            Some(Ok(msg)) => {
+                if let Some(ieee) = self.on_message(msg) {
+                    let now = Instant::now();
+                    if let Some(web) = &self.web {
+                        web.seen(ieee, now);
+                    }
+                    if self.availability.seen(ieee, now) {
+                        self.announce(ieee, true).await;
+                    }
+                }
+            }
             Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
             None if frame.frame_type == FrameType::Areq => tracing::debug!(
                 subsystem = ?frame.subsystem,
@@ -542,7 +584,8 @@ impl Bridge<'_> {
         Ok(())
     }
 
-    fn on_message(&mut self, msg: IncomingMsg) {
+    /// Handles a frame; returns the known device it came from.
+    fn on_message(&mut self, msg: IncomingMsg) -> Option<Eui64> {
         let known = match msg.src {
             Address::Short(addr) => self.db.as_ref().and_then(|db| db.device_by_nwk(addr)),
             Address::Ieee(ieee) => self.db.as_ref().and_then(|db| db.device(ieee)),
@@ -559,9 +602,10 @@ impl Bridge<'_> {
             Ok(zcl) => zcl,
             Err(err) => {
                 tracing::warn!(src, cluster = format!("0x{:04x}", msg.cluster), data = hex(&msg.data), %err, "not a ZCL frame");
-                return;
+                return known.map(|d| d.ieee_addr);
             }
         };
+        let from = known.as_ref().map(|d| d.ieee_addr);
 
         // Answer every copy: a retransmission means our earlier answer was lost.
         if let (Some(reply), Address::Short(dst_addr)) = (zcl.default_response(), msg.src) {
@@ -587,14 +631,14 @@ impl Bridge<'_> {
                 data = hex(&msg.data),
                 "frame from device"
             );
-            return;
+            return from;
         };
         if self
             .seen
             .is_duplicate(addr, msg.cluster, zcl.header.seq, Instant::now())
         {
             tracing::debug!(src, seq = zcl.header.seq, "retransmission dropped");
-            return;
+            return from;
         }
         match zcl.global_command() {
             Some(Ok(command)) => {
@@ -619,10 +663,10 @@ impl Bridge<'_> {
                         name,
                         model = def.model,
                         changed = %show(&fields),
-                        state,
+                        state = %state,
                         "device state"
                     );
-                    return;
+                    return from;
                 }
                 tracing::info!(
                     src,
@@ -645,6 +689,75 @@ impl Bridge<'_> {
                 payload = hex(&zcl.payload),
                 "cluster command from device"
             ),
+        }
+        from
+    }
+
+    /// Starts tracking devices from the database: routers are checked,
+    /// end devices time out.
+    fn track_devices(&mut self) {
+        for d in self.db.iter().flat_map(|db| db.devices()) {
+            let kind = match d.device_type {
+                crate::database::DeviceType::Coordinator => continue,
+                crate::database::DeviceType::Router => Kind::Active,
+                _ => Kind::Passive,
+            };
+            self.availability.track(d.ieee_addr, kind);
+        }
+    }
+
+    async fn check_availability(&mut self) {
+        let now = Instant::now();
+        for ieee in self.availability.expire(now) {
+            self.announce(ieee, false).await;
+        }
+        for ieee in self.availability.due(now) {
+            let Some(device) = self.db.as_ref().and_then(|db| db.device(ieee)).cloned() else {
+                continue;
+            };
+            let (zcl, done) = (self.zcl.clone(), self.done.clone());
+            tokio::spawn(async move {
+                let endpoint = control::default_endpoint(&device);
+                let request = devices::Request::Read {
+                    cluster: 0x0000,
+                    attributes: vec![0x0000],
+                };
+                // Two tries: a single lost frame should not mark a router offline.
+                let mut answered = false;
+                for _ in 0..2 {
+                    if zcl
+                        .execute(device.nwk_addr, endpoint, &request)
+                        .await
+                        .is_ok()
+                    {
+                        answered = true;
+                        break;
+                    }
+                }
+                let _ = done.send(Done::Check { ieee, answered });
+            });
+        }
+    }
+
+    async fn announce(&self, ieee: Eui64, online: bool) {
+        let name = self.topic(ieee);
+        if online {
+            tracing::info!(%ieee, name, "device online");
+        } else {
+            tracing::warn!(%ieee, name, "device offline");
+        }
+        if let Some(web) = &self.web {
+            web.set_available(ieee, online);
+        }
+        self.publish_availability(ieee, online).await;
+    }
+
+    async fn publish_availability(&self, ieee: Eui64, online: bool) {
+        if let Some(mqtt) = &self.mqtt {
+            let state = if online { "online" } else { "offline" };
+            let topic = format!("{}/availability", self.topic(ieee));
+            mqtt.publish_json(&topic, &json!({"state": state}), true)
+                .await;
         }
     }
 }
