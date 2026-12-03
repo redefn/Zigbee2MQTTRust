@@ -1,0 +1,201 @@
+//! Views and handlers with a made-up two-channel dimmer.
+
+use serde_json::json;
+
+use super::*;
+
+const DIMMER: &str = "0xa4c1380123456789";
+
+fn dimmer(state: Json) -> DeviceView {
+    DeviceView {
+        ieee: DIMMER.parse().unwrap(),
+        name: "Living room dimmer".into(),
+        room: Some("Salon".into()),
+        def: devices::find("TS110E", "_TZ3210_pagajpog"),
+        model_id: Some("TS110E".into()),
+        labels: BTreeMap::from([("l1".to_string(), "Lampa sufitowa".to_string())]),
+        state: state.as_object().unwrap().clone(),
+    }
+}
+
+fn shared(devices: Vec<DeviceView>) -> (Arc<Shared>, mpsc::Receiver<Request>) {
+    let (tx, rx) = mpsc::channel(8);
+    let shared = Shared::new(tx);
+    shared.set_devices(devices);
+    (shared, rx)
+}
+
+async fn body(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn tiles_show_each_channel() {
+    let d = dimmer(json!({"state_l1": "ON", "brightness_l1": 127, "state_l2": "OFF"}));
+    let tiles = tiles(&d);
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0].label, "Lampa sufitowa");
+    assert_eq!(tiles[0].state_text, "Włączone · 50%");
+    assert_eq!(tiles[0].big, "50%");
+    assert_eq!(tiles[1].label, "Living room dimmer · l2");
+    assert_eq!(tiles[1].state_text, "Wyłączone");
+    let html = tiles[0].render().unwrap();
+    assert!(
+        html.contains(r#"id="tile-0xa4c1380123456789-l1""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"hx-vals='{"state_l1": "TOGGLE"}'"#),
+        "{html}"
+    );
+    assert!(html.contains("is-on"));
+}
+
+#[test]
+fn unsupported_devices_have_no_controls() {
+    let mut d = dimmer(json!({}));
+    d.def = None;
+    d.model_id = Some("TS0601".into());
+    let tiles = tiles(&d);
+    assert_eq!(tiles.len(), 1);
+    assert_eq!(tiles[0].state_text, "Nieobsługiwane · TS0601");
+    assert!(!tiles[0].render().unwrap().contains("hx-post"));
+}
+
+#[test]
+fn sheet_offers_the_channels_settings_only() {
+    let d = dimmer(
+        json!({"state_l2": "ON", "brightness_l2": 200, "min_brightness_l2": 89, "linkquality": 80}),
+    );
+    let chs = channels(&d);
+    let l2 = sheet_body(&d, &chs[1]);
+    assert_eq!(l2.pct, 79);
+    let fields: Vec<_> = l2.settings.iter().map(|s| s.field.as_str()).collect();
+    // Power-on behaviour exists on l1 only.
+    assert_eq!(fields, ["min_brightness_l2", "max_brightness_l2"]);
+    let html = l2.render().unwrap();
+    assert!(
+        html.contains(r#"value="200" name="brightness_l2""#),
+        "{html}"
+    );
+    assert!(html.contains("Jakość łącza: 80"));
+    let l1 = sheet_body(&d, &chs[0]);
+    assert_eq!(l1.settings.last().unwrap().field, "power_on_behavior_l1");
+    assert_eq!(l1.on, None);
+}
+
+#[test]
+fn summary_uses_polish_plurals() {
+    let text = |n: usize| {
+        let devices: Vec<_> = (0..n.max(1))
+            .map(|i| {
+                let mut d = dimmer(json!({"state_l1": if i < n { "ON" } else { "OFF" }}));
+                d.ieee = Eui64([i as u8; 8]);
+                d
+            })
+            .collect();
+        summary(&devices).text
+    };
+    assert_eq!(text(0), "Wszystkie światła wyłączone");
+    assert_eq!(text(1), "1 światło włączone");
+    assert_eq!(text(3), "3 światła włączone");
+    assert_eq!(text(5), "5 świateł włączonych");
+    assert_eq!(text(12), "12 świateł włączonych");
+    assert_eq!(text(22), "22 światła włączone");
+}
+
+#[test]
+fn form_values_become_json() {
+    let form = HashMap::from([
+        ("brightness_l1".to_string(), "128".to_string()),
+        ("state_l1".to_string(), "ON".to_string()),
+    ]);
+    assert_eq!(
+        message(form),
+        json!({"brightness_l1": 128, "state_l1": "ON"})
+    );
+}
+
+#[tokio::test]
+async fn home_groups_by_room() {
+    let mut other = dimmer(json!({}));
+    other.ieee = "0xa4c1380000000001".parse().unwrap();
+    other.room = None;
+    let (shared, _rx) = shared(vec![other, dimmer(json!({"state_l1": "ON"}))]);
+    let html = body(home(Ax(shared)).await).await;
+    let salon = html.find(">Salon<").unwrap();
+    let none = html.find(">Bez pomieszczenia<").unwrap();
+    assert!(salon < none);
+    assert!(html.contains("1 światło włączone"));
+    // Only the room with a light on offers turning it off.
+    assert_eq!(html.matches(">Zgaś<").count(), 1);
+}
+
+#[tokio::test]
+async fn controls_send_requests() {
+    let (shared, mut rx) = shared(vec![dimmer(json!({"state_l1": "ON", "state_l2": "OFF"}))]);
+    let form = HashMap::from([("brightness_l2".to_string(), "100".to_string())]);
+    let status = set(Ax(shared.clone()), Path(DIMMER.into()), Form(form)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        Request::Set {
+            device: DIMMER.into(),
+            payload: br#"{"brightness_l2":100}"#.to_vec()
+        }
+    );
+
+    let form = HashMap::from([("room".to_string(), "Salon".to_string())]);
+    room_off(Ax(shared.clone()), Form(form)).await;
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        Request::Set {
+            device: DIMMER.into(),
+            payload: br#"{"state_l1":"OFF"}"#.to_vec()
+        }
+    );
+
+    let html = body(permit_join(Ax(shared)).await).await;
+    assert!(html.contains("Parowanie otwarte (2 min)"));
+    assert!(
+        matches!(rx.recv().await.unwrap(), Request::Bridge { name, .. } if name == "permit_join")
+    );
+}
+
+#[tokio::test]
+async fn sheet_and_live_fragments() {
+    let (shared, _rx) = shared(vec![dimmer(json!({"state_l1": "OFF"}))]);
+    let html = body(sheet(Ax(shared.clone()), Path((DIMMER.into(), "l1".into()))).await).await;
+    assert!(html.contains("Tuya 2 channel dimmer (TS110E_2gang_2)"));
+    assert!(html.contains(r#"id="sheet-0xa4c1380123456789-l1""#));
+    let missing = sheet(Ax(shared.clone()), Path((DIMMER.into(), "l9".into()))).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let mut changes = shared.changes.subscribe();
+    shared.set_state(
+        DIMMER.parse().unwrap(),
+        json!({"state_l1": "ON"}).as_object().unwrap(),
+    );
+    assert!(matches!(changes.recv().await.unwrap(), Change::Device(_)));
+    let html = device_fragments(&shared, DIMMER.parse().unwrap()).unwrap();
+    for id in [
+        "summary",
+        "tile-0xa4c1380123456789-l1",
+        "tile-0xa4c1380123456789-l2",
+        "sheet-0xa4c1380123456789-l2",
+    ] {
+        assert!(html.contains(&format!(r#"id="{id}""#)), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn serves_assets() {
+    assert_eq!(asset(Path("app.css".into())).await.status(), StatusCode::OK);
+    assert_eq!(
+        asset(Path("../Cargo.toml".into())).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}

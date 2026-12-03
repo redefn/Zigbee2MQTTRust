@@ -1,0 +1,22 @@
+<div class="scrim" data-close></div>
+<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+  <div class="grip" aria-hidden="true"></div>
+  <div class="sheet-head">
+    <div class="sheet-icon" aria-hidden="true">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"></path></svg>
+    </div>
+    <div class="sheet-title">
+      <h2 id="sheet-title">{{ body.label }}</h2>
+      <span class="muted">{{ subtitle }}</span>
+    </div>
+    <button type="button" class="btn-round" data-close aria-label="Zamknij">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+    </button>
+  </div>
+  {{ body|safe }}
+  <dl class="facts">
+    <dt>Urządzenie</dt><dd>{{ device_name }}</dd>
+    <dt>Model</dt><dd>{{ model }}</dd>
+    <dt>IEEE</dt><dd class="mono">{{ ieee }}</dd>
+  </dl>
+</div>

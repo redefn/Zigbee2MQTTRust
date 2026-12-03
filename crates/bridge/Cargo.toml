@@ -16,13 +16,15 @@ clap = { workspace = true, features = ["env"] }
 tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+futures.workspace = true
 devices = { path = "../devices" }
 zcl = { path = "../zcl" }
 znp = { path = "../znp" }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 rumqttc = { version = "0.25.1", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query"] }
+askama = "0.16.1"
 
 [dev-dependencies]
 tempfile = "3"
-futures.workspace = true
 tokio-util.workspace = true

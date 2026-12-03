@@ -17,10 +17,14 @@ server = "mqtt://localhost:1883"
 # base_topic = "z2m-rs"
 # client_id = "z2m-rs"
 
-# Web interface, from phase 3.4.
-# [web]
-# listen = "0.0.0.0:8080"
+# Web interface: http://<host>:8080. No login: it trusts the local network.
+[web]
+listen = "0.0.0.0:8080"
 
 # Names used in logs, MQTT topics and the web interface; the IEEE address otherwise.
 [devices."0xa4c1380123456789"]
 name = "Living room dimmer"
+# Groups the device in the web interface.
+room = "Living room"
+# Labels for the channels of a multi-channel device.
+channels = { l1 = "Ceiling", l2 = "Wall lamp" }
