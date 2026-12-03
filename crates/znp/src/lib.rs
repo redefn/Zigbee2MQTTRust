@@ -7,6 +7,12 @@
 use bytes::{Buf, BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
+pub mod client;
+pub mod mt;
+pub mod transport;
+
+pub use client::Client;
+
 pub const SOF: u8 = 0xFE;
 pub const MAX_DATA_LEN: usize = 250;
 
@@ -95,6 +101,28 @@ pub enum Error {
     TooLong(usize),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("no response to {subsystem:?} 0x{command:02x} within {timeout_ms} ms")]
+    Timeout {
+        subsystem: Subsystem,
+        command: u8,
+        timeout_ms: u64,
+    },
+    #[error("no matching event within {timeout_ms} ms")]
+    EventTimeout { timeout_ms: u64 },
+    #[error("connection to the coordinator is closed")]
+    Closed,
+    #[error("{subsystem:?} 0x{command:02x} returned status 0x{status:02x}")]
+    Status {
+        subsystem: Subsystem,
+        command: u8,
+        status: u8,
+    },
+    #[error("malformed {what} payload: {len} bytes")]
+    Malformed { what: &'static str, len: usize },
+    #[error(
+        "unsupported coordinator address {0:?}, expected tcp://host:port or a serial device path"
+    )]
+    Address(String),
 }
 
 fn fcs(bytes: &[u8]) -> u8 {
