@@ -8,6 +8,7 @@ use anyhow::bail;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
 use znp::af::{Address, Af, DataRequest, IncomingMsg};
+use znp::zdo::Indication;
 use znp::{Client, FrameType};
 
 /// A frame with the same source, cluster and ZCL sequence number within this
@@ -37,6 +38,17 @@ pub async fn listen(client: &Client) -> anyhow::Result<()> {
                 Err(RecvError::Closed) => bail!("connection to the coordinator closed"),
             },
         };
+        match Indication::parse(&frame) {
+            Some(Ok(indication)) => {
+                log_indication(indication);
+                continue;
+            }
+            Some(Err(err)) => {
+                tracing::warn!(%err, "unparseable ZDO indication");
+                continue;
+            }
+            None => {}
+        }
         match IncomingMsg::parse(&frame) {
             Some(Ok(msg)) => handle(&af, &mut seen, msg),
             Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
@@ -47,6 +59,50 @@ pub async fn listen(client: &Client) -> anyhow::Result<()> {
                 "coordinator event"
             ),
             None => {}
+        }
+    }
+}
+
+fn log_indication(indication: Indication) {
+    match indication {
+        Indication::DeviceAnnounce {
+            nwk_addr,
+            ieee,
+            capabilities,
+        } => tracing::info!(
+            nwk_addr = format!("0x{nwk_addr:04x}"),
+            %ieee,
+            router = capabilities.is_router(),
+            mains_powered = capabilities.mains_powered(),
+            "device announced"
+        ),
+        Indication::TrustCenterDevice {
+            nwk_addr,
+            ieee,
+            parent,
+        } => tracing::info!(
+            nwk_addr = format!("0x{nwk_addr:04x}"),
+            %ieee,
+            parent = format!("0x{parent:04x}"),
+            "device joining"
+        ),
+        Indication::Leave {
+            nwk_addr,
+            ieee,
+            rejoin,
+            ..
+        } => tracing::info!(
+            nwk_addr = format!("0x{nwk_addr:04x}"),
+            %ieee,
+            rejoin,
+            "device left"
+        ),
+        Indication::PermitJoin { duration: 0 } => tracing::info!("joining closed"),
+        Indication::PermitJoin { duration } => {
+            tracing::info!(seconds = duration, "joining open")
+        }
+        Indication::SourceRoute { dst_addr, relays } => {
+            tracing::debug!(dst = format!("0x{dst_addr:04x}"), ?relays, "source route")
         }
     }
 }

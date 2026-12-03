@@ -120,6 +120,32 @@ pub async fn wait_for(
         }))
 }
 
+/// Waits for the AREQ `subsystem`/`command` whose data matches `filter`. A
+/// timeout is reported as [`Error::Timeout`] naming the awaited command.
+pub async fn wait_for_areq(
+    events: &mut broadcast::Receiver<Frame>,
+    timeout: Duration,
+    subsystem: Subsystem,
+    command: u8,
+    filter: impl Fn(&[u8]) -> bool,
+) -> Result<Frame, Error> {
+    wait_for(events, timeout, |f| {
+        f.frame_type == FrameType::Areq
+            && f.subsystem == subsystem
+            && f.command == command
+            && filter(&f.data)
+    })
+    .await
+    .map_err(|err| match err {
+        Error::EventTimeout { timeout_ms } => Error::Timeout {
+            subsystem,
+            command,
+            timeout_ms,
+        },
+        other => other,
+    })
+}
+
 async fn run<T>(
     mut framed: Framed<T, ZnpCodec>,
     mut outgoing: mpsc::Receiver<Frame>,

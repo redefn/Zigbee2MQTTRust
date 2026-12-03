@@ -4,6 +4,7 @@ use anyhow::{bail, Context};
 use clap::Parser;
 use znp::{mt, Client, Subsystem};
 
+mod describe;
 mod listen;
 
 /// Wait for the coordinator to report it is running after ZDO_STARTUP_FROM_APP.
@@ -25,6 +26,10 @@ struct Args {
     /// Keep running and log every frame devices send to the coordinator, until Ctrl-C.
     #[arg(long)]
     listen: bool,
+    /// Ask the device with this network address (e.g. 0x1a2b) for its node
+    /// descriptor, endpoints and clusters. Needs a running network.
+    #[arg(long, value_name = "ADDR", value_parser = describe::parse_addr)]
+    describe: Option<u16>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -96,6 +101,13 @@ async fn main() -> anyhow::Result<()> {
             state = device.device_state,
             "coordinator is not running a network; run with --start to resume it"
         );
+    }
+
+    if args.describe.is_some() && !running {
+        bail!("--describe needs a running network; add --start");
+    }
+    if let Some(addr) = args.describe {
+        describe::describe(&client, addr).await?;
     }
 
     if args.listen {

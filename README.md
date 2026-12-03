@@ -38,6 +38,12 @@ z2m-rs --coordinator tcp://slzb-06.local:6638
 
 # Resumes the network stored in the adapter and registers endpoint 1.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start
+
+# Logs device frames and network events (joins, announces, leaves) until Ctrl-C, answering Default Responses.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen
+
+# Asks one device for its node descriptor, endpoints and clusters. Changes nothing on the device.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --describe 0x1a2b
 ```
 
 `--start` refuses to run on an adapter without a commissioned network: z2m-rs cannot form a network yet, so form it
