@@ -48,7 +48,14 @@ z2m-rs --coordinator tcp://slzb-06.local:6638 --start --describe 0x1a2b
 # Lets new devices join for 60 seconds (1-254), logging them; Ctrl-C closes joining early.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --permit-join 60
 
-# Reads Zigbee2MQTT's device database; --listen names devices from it and saves their address changes.
+# Zigbee2MQTT-style /set and /get for a device in the database (IEEE or network address).
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --database ./database.db \
+  --device 0x1a2b --set '{"state_l1":"ON","brightness_l1":128}'
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --database ./database.db \
+  --device 0x1a2b --get '{"state_l2":"","brightness_l2":""}'
+
+# Reads Zigbee2MQTT's device database; --listen logs the state of supported devices as they report it
+# ({"state_l1":"ON","brightness_l1":128,...}) and saves address changes.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen --database ./database.db
 ```
 

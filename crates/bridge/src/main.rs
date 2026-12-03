@@ -4,10 +4,12 @@ use anyhow::{bail, Context};
 use clap::Parser;
 use znp::{mt, Client, Subsystem};
 
+mod control;
 mod database;
 mod describe;
 mod listen;
 mod permit_join;
+mod zcl_request;
 
 /// Wait for the coordinator to report it is running after ZDO_STARTUP_FROM_APP.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,6 +39,15 @@ struct Args {
     /// listening stops. Needs a running network.
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(1..=254))]
     permit_join: Option<u8>,
+    /// Device for --set and --get: IEEE address (0x and 16 hex digits) or network address.
+    #[arg(long, value_name = "ADDR", requires = "database")]
+    device: Option<String>,
+    /// Send a Zigbee2MQTT `/set` message to --device, e.g. '{"state_l1":"ON","brightness_l1":128}'.
+    #[arg(long, value_name = "JSON", requires = "device")]
+    set: Option<String>,
+    /// Send a Zigbee2MQTT `/get` message to --device, e.g. '{"brightness_l2":""}'.
+    #[arg(long, value_name = "JSON", requires = "device")]
+    get: Option<String>,
     /// Zigbee2MQTT's `database.db`. Lists the known devices at startup; `--listen`
     /// saves announced network address changes to it. Use a copy while z2m-rs is
     /// in development, never the file of a Zigbee2MQTT that still runs.
@@ -131,6 +142,19 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(addr) = args.describe {
         describe::describe(&client, addr).await?;
+    }
+
+    if (args.set.is_some() || args.get.is_some()) && !running {
+        bail!("--set and --get need a running network; add --start");
+    }
+    if let (Some(device), Some(db)) = (&args.device, &db) {
+        let zcl = zcl_request::ZclClient::new(client.clone());
+        if let Some(message) = &args.get {
+            control::get(&zcl, db, device, message).await?;
+        }
+        if let Some(message) = &args.set {
+            control::set(&zcl, db, device, message).await?;
+        }
     }
 
     if args.permit_join.is_some() && !running {

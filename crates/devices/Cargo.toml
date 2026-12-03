@@ -1,6 +1,9 @@
 [package]
 name = "devices"
+description = "Device definitions and Zigbee2MQTT-compatible converters"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
+serde_json.workspace = true
+zcl = { path = "../zcl" }

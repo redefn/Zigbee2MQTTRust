@@ -99,15 +99,22 @@ each step's timeout short.
 
 ### 2.7 Device definitions (`devices`)
 
-- Definition format: fingerprint (model id + manufacturer names), endpoint map (`l1`, `l2`), exposes, and a list
-  of converters, as TOML files compiled into the binary for the MVP.
-- Converter primitives, each with a `from_zigbee` (frame → state fields) and `to_zigbee` (set field → command)
-  side: `on_off`, `level` (0–254 scaling), `tuya_dp` (bool, value, enum, with scaling), `tuya_level`
-  (Level Control 0xF0 / 0xF000, min/max attributes 0xFC03/0xFC04).
-- First definitions: `TS0601_dimmer_2` (EF00 datapoints) and `TS110E_2gang_2` (standard On/Off + Tuya level),
-  ported from zigbee-herdsman-converters (MIT). The real model is confirmed from the interview or Z2M's
-  `database.db`.
-- Behaviour to copy exactly: when `/set` carries both `state: ON` and `brightness`, send only brightness.
+Done for the MVP device, with these decisions:
+
+- Definitions are Rust data (`crates/devices/src/definitions.rs`) instead of TOML: one device does not justify a
+  parser in the binary. Converters are an enum per upstream converter, ported line by line from
+  zigbee-herdsman-converters (MIT), quirks included (brightness reported on 0–255 but set on 0–254;
+  `min_brightness`/`max_brightness` reports without endpoint name).
+- `TS110E_2gang_2` only. `TS0601_dimmer_2` (EF00 datapoints) is dropped: `database.db` confirms the device is a
+  TS110E. `tz.light_brightness_move` is not ported (not exposed); `configure` comes with the interview (2.6).
+- `plan_set`/`plan_get` follow Zigbee2MQTT's `publish.ts`: endpoint from the key suffix, one call per converter
+  and endpoint, endpoint name stripped from the message the converter sees, optimistic state with the suffix
+  added back. When `/set` carries both `state: ON` and `brightness`, only the level is sent.
+- One deliberate difference from upstream, verified on the real `_TZ3210_pagajpog`: it acknowledges
+  `moveToLevelTuya` on a channel that is off and stays off, so z2m-rs sends On first in that case (upstream does
+  the same for other TS110E variants).
+- The device sends no report after a command, only after a wall button press. CLI: `--device <addr> --set <json>`
+  and `--get <json>`; `--set` reads the attributes behind the keys first, since the CLI keeps no state between runs.
 
 ## Phase 3: Zigbee2MQTT-compatible MQTT API
 
