@@ -7,6 +7,7 @@
 use bytes::{Buf, BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
+pub mod af;
 pub mod client;
 pub mod mt;
 pub mod transport;

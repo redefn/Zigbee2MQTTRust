@@ -18,12 +18,17 @@ pub mod util {
 
 pub mod zdo {
     pub const STARTUP_FROM_APP: u8 = 0x40;
+    pub const EXT_ROUTE_DISC: u8 = 0x45;
     pub const EXT_NWK_INFO: u8 = 0x50;
     pub const STATE_CHANGE_IND: u8 = 0xC0;
 }
 
 pub mod af {
     pub const REGISTER: u8 = 0x00;
+    pub const DATA_REQUEST: u8 = 0x01;
+    pub const DATA_CONFIRM: u8 = 0x80;
+    pub const INCOMING_MSG: u8 = 0x81;
+    pub const INCOMING_MSG_EXT: u8 = 0x82;
 }
 
 /// NV item IDs (Z-Stack 3.x).
@@ -88,17 +93,17 @@ impl std::fmt::Debug for Eui64 {
     }
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     what: &'static str,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8], what: &'static str) -> Self {
+    pub(crate) fn new(data: &'a [u8], what: &'static str) -> Self {
         Self { data, what }
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
         if self.data.len() < n {
             return Err(Error::Malformed {
                 what: self.what,
@@ -110,27 +115,27 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn u8(&mut self) -> Result<u8, Error> {
+    pub(crate) fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16, Error> {
+    pub(crate) fn u16(&mut self) -> Result<u16, Error> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn u32(&mut self) -> Result<u32, Error> {
+    pub(crate) fn u32(&mut self) -> Result<u32, Error> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn eui64(&mut self) -> Result<Eui64, Error> {
+    pub(crate) fn eui64(&mut self) -> Result<Eui64, Error> {
         let mut out = [0; 8];
         out.copy_from_slice(self.take(8)?);
         Ok(Eui64(out))
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 }
