@@ -1,0 +1,38 @@
+# z2m-rs with docker compose. In a directory with this file:
+#   mkdir data
+#   cp config.example.toml data/config.toml     # then edit it, see below
+#   cp <zigbee2mqtt>/data/database.db data/     # to take over Zigbee2MQTT's network
+#   docker compose up -d && docker compose logs -f
+#
+# In data/config.toml:
+#   database = "/data/database.db"
+#   coordinator by IP address (tcp://192.168.1.20:6638): .local names do not
+#   resolve in the container.
+#   [web] listen = "0.0.0.0:8080" for the web interface on port 8080.
+services:
+  z2m-rs:
+    image: ghcr.io/redefn/zigbee2mqttrust:latest
+    container_name: z2m-rs
+    restart: unless-stopped
+    # The host's network: reaches a broker listening on localhost only
+    # (mqtt://127.0.0.1:1883) and serves the web interface on the host's port.
+    network_mode: host
+    # Files in ./data belong to this user (the first user on Raspberry Pi OS).
+    user: "1000:1000"
+    volumes:
+      - ./data:/data
+    environment:
+      - RUST_LOG=info
+    # A USB adapter instead of a network one (coordinator = "/dev/ttyUSB0"):
+    # devices:
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
+    # group_add:
+    #   - dialout
+    # Time to save state.json and mark the bridge offline on MQTT.
+    stop_grace_period: 20s
+    # Keep logs small on an SD card.
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"

@@ -2,3 +2,4 @@
 *.log
 docker/z2m/data/
 docker/mosquitto/data/
+/dist

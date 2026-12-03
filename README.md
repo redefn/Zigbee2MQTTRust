@@ -26,7 +26,8 @@ scp target/arm-unknown-linux-musleabihf/release/z2m-rs pi@raspberrypi.local:
 ```
 
 The Pi Zero and Zero W are ARMv6: an `armv7-*` target fails with "Illegal instruction". For a Pi Zero 2 W running a
-64-bit OS use `aarch64-unknown-linux-musl`. CI builds the ARMv6 binary on every PR (artifact `pi-zero-armv6`).
+64-bit OS use `aarch64-unknown-linux-musl`. CI builds static binaries for ARMv6, arm64 and amd64 on every PR
+(artifacts `z2m-rs-armv6`, `z2m-rs-arm64`, `z2m-rs-amd64`).
 
 ## Talking to the coordinator
 
@@ -95,7 +96,18 @@ With `[web] listen = "0.0.0.0:8080"`, `--listen` serves a phone-friendly page wi
 by room, live state, on/off, brightness and settings. It needs no internet access (htmx is built in) and has no
 login, so keep it on the local network.
 
+## Running in Docker
+
+Every merge to `main` publishes `ghcr.io/redefn/zigbee2mqttrust:latest` for `linux/arm/v6` (Pi Zero), `linux/arm64`
+and `linux/amd64`: the static binary on an empty base, about 4 MB. `deploy/docker-compose.yml` runs it with
+`./data` (`config.toml`, `database.db`, `state.json`) mounted at `/data`; its header lists the steps. It uses the
+host's network, so a Mosquitto listening on localhost only is reachable at `mqtt://127.0.0.1:1883`. Give the
+coordinator's IP address: `.local` names do not resolve in the container. Building the image locally:
+`docs/docker.md`.
+
 ## Running as a service
+
+Without Docker:
 
 `deploy/config.example.toml` documents the configuration file (`--config`; flags override it) and
 `deploy/z2m-rs.service` runs `z2m-rs --config /etc/z2m-rs/config.toml --start --listen` under systemd, with install

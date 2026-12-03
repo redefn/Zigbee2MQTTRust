@@ -573,7 +573,11 @@ async fn events(Ax(shared): Ax<Arc<Shared>>) -> impl IntoResponse {
             return Some((Ok::<_, Infallible>(event), (rx, shared)));
         }
     });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    // Reverse proxies (nginx and others) would otherwise hold events back.
+    (
+        [("x-accel-buffering", "no")],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    )
 }
 
 async fn asset(Path(file): Path<String>) -> Response {
