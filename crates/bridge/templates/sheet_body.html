@@ -1,0 +1,47 @@
+<div class="sheet-body" id="{{ id }}">
+  {% if let Some(field) = state_field %}
+  <button type="button" class="toggle-row{% if on == Some(true) %} is-on{% endif %}" aria-pressed="{% if on == Some(true) %}true{% else %}false{% endif %}"
+    hx-post="/set/{{ ieee }}" hx-vals='{"{{ field }}": "{% if on == Some(true) %}OFF{% else %}ON{% endif %}"}' hx-swap="none">
+    <span class="toggle-label">{% if on == Some(true) %}Włączone{% else if on == Some(false) %}Wyłączone{% else %}Nieznany stan{% endif %}</span>
+    <span class="switch" aria-hidden="true"><span class="knob"></span></span>
+  </button>
+  {% endif %}
+  {% if let Some(field) = brightness_field %}
+  <div class="field">
+    <div class="field-head">
+      <label for="{{ id }}-level">Jasność</label>
+      <output id="{{ id }}-pct" class="big-value">{{ pct }}%</output>
+    </div>
+    <input id="{{ id }}-level" type="range" min="1" max="254" value="{{ brightness }}" name="{{ field }}" data-pct="{{ id }}-pct"
+      hx-post="/set/{{ ieee }}" hx-trigger="input changed delay:300ms" hx-swap="none">
+    <div class="presets">
+      {% for p in presets %}
+      <button type="button" class="btn-preset" hx-post="/set/{{ ieee }}" hx-vals='{"{{ field }}": {{ p.1 }}}' hx-swap="none">{{ p.0 }}%</button>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+  {% if !settings.is_empty() %}
+  <div class="settings">
+    <h3>Ustawienia</h3>
+    {% for s in settings %}
+    <div class="setting">
+      <label for="{{ id }}-{{ s.field }}">{{ s.label }}</label>
+      {% if s.options.is_empty() %}
+      <input id="{{ id }}-{{ s.field }}" type="number" min="1" max="254" name="{{ s.field }}" value="{{ s.value }}"
+        hx-post="/set/{{ ieee }}" hx-trigger="change" hx-swap="none">
+      {% else %}
+      <select id="{{ id }}-{{ s.field }}" name="{{ s.field }}" hx-post="/set/{{ ieee }}" hx-trigger="change" hx-swap="none">
+        {% for o in s.options %}
+        <option value="{{ o.0 }}"{% if o.0 == s.value %} selected{% endif %}>{{ o.1 }}</option>
+        {% endfor %}
+      </select>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% if let Some(lqi) = linkquality %}
+  <p class="muted small">Jakość łącza: {{ lqi }}</p>
+  {% endif %}
+</div>

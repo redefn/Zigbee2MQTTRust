@@ -89,6 +89,12 @@ mosquitto_pub -t 'z2m-rs/bridge/request/permit_join' -m '{"time":60}'
 Errors come back on `<name>/error`; `bridge/devices`, `bridge/event` and `bridge/state` describe the bridge. All
 topics are listed in `crates/bridge/src/mqtt.rs`.
 
+## Web interface
+
+With `[web] listen = "0.0.0.0:8080"`, `--listen` serves a phone-friendly page with every device's channels grouped
+by room, live state, on/off, brightness and settings. It needs no internet access (htmx is built in) and has no
+login, so keep it on the local network.
+
 ## Running as a service
 
 `deploy/config.example.toml` documents the configuration file (`--config`; flags override it) and

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121417">
+<title>{{ title }}</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/htmx.min.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="top-text">
+      <h1>{{ title }}</h1>
+      {{ summary|safe }}
+    </div>
+    <button type="button" class="btn-ghost" id="permit-join" hx-post="/permit-join" hx-swap="outerHTML">Dodaj urządzenie</button>
+  </header>
+  <main class="sections">
+    {% for section in sections %}
+    <section class="room" aria-labelledby="room-{{ loop.index }}">
+      <div class="room-head">
+        <h2 id="room-{{ loop.index }}">{{ section.name }}</h2>
+        {% if section.any_on %}
+        <form hx-post="/room-off" hx-swap="none">
+          <input type="hidden" name="room" value="{{ section.name }}">
+          <button type="submit" class="btn-small">Zgaś</button>
+        </form>
+        {% endif %}
+      </div>
+      <div class="tiles">
+        {% for tile in section.tiles %}{{ tile|safe }}{% endfor %}
+      </div>
+    </section>
+    {% endfor %}
+    {% if sections.is_empty() %}
+    <p class="empty">Brak urządzeń. Dodaj urządzenie i włącz jego parowanie.</p>
+    {% endif %}
+  </main>
+</div>
+<div id="sheet"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

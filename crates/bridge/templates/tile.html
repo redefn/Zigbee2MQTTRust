@@ -1,0 +1,22 @@
+<div class="tile{% if on == Some(true) %} is-on{% endif %}" id="{{ id }}">
+  <div class="tile-top">
+    {% if let Some(field) = toggle_field %}
+    <button type="button" class="tile-icon" aria-pressed="{% if on == Some(true) %}true{% else %}false{% endif %}" aria-label="Włącz lub wyłącz: {{ label }}"
+      hx-post="/set/{{ ieee }}" hx-vals='{"{{ field }}": "TOGGLE"}' hx-swap="none">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"></path></svg>
+    </button>
+    {% else %}
+    <span class="tile-icon is-muted" aria-hidden="true">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 8v5M12 16h.01"></path></svg>
+    </span>
+    {% endif %}
+    <span class="tile-big">{{ big }}</span>
+  </div>
+  <button type="button" class="tile-open" aria-label="Szczegóły: {{ label }}" hx-get="/sheet/{{ ieee }}/{{ channel }}" hx-target="#sheet">
+    <span class="tile-text">
+      <span class="tile-name">{{ label }}</span>
+      <span class="tile-state">{{ state_text }}</span>
+    </span>
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#9AA3AE" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+  </button>
+</div>

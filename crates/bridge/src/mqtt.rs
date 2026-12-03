@@ -1,5 +1,6 @@
 //! MQTT connection: publishes what the bridge hands it under the base topic
-//! and turns subscribed messages into [`Request`]s.
+//! and turns subscribed messages into [`Request`]s, which the web interface
+//! sends too.
 //!
 //! Topics, below `<base>/`:
 //!
@@ -91,8 +92,9 @@ impl Publisher {
     }
 }
 
-/// Connects in the background and keeps reconnecting.
-pub fn start(config: &config::Mqtt) -> anyhow::Result<(Publisher, mpsc::Receiver<Request>)> {
+/// Connects in the background and keeps reconnecting; subscribed messages go
+/// to `requests`.
+pub fn start(config: &config::Mqtt, requests: mpsc::Sender<Request>) -> anyhow::Result<Publisher> {
     let (host, port) = config::mqtt_address(&config.server)?;
     let base = config.base_topic.trim_end_matches('/').to_string();
     let mut options = MqttOptions::new(&config.client_id, host, port);
@@ -107,7 +109,6 @@ pub fn start(config: &config::Mqtt) -> anyhow::Result<(Publisher, mpsc::Receiver
         options.set_credentials(user, config.password.clone().unwrap_or_default());
     }
     let (client, mut eventloop) = AsyncClient::new(options, 64);
-    let (requests, rx) = mpsc::channel(64);
     let publisher = Publisher {
         client: client.clone(),
         base: base.clone(),
@@ -156,7 +157,7 @@ pub fn start(config: &config::Mqtt) -> anyhow::Result<(Publisher, mpsc::Receiver
             }
         }
     });
-    Ok((publisher, rx))
+    Ok(publisher)
 }
 
 async fn subscribe(client: &AsyncClient, base: &str) -> anyhow::Result<()> {

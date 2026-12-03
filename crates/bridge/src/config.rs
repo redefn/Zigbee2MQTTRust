@@ -15,6 +15,8 @@
 //!
 //! [devices."0xa4c1380123456789"]
 //! name = "Living room dimmer"
+//! room = "Living room"
+//! channels = { l1 = "Ceiling", l2 = "Wall lamp" }
 //! ```
 //!
 //! Unknown keys are refused, so a typo does not silently fall back to a default.
@@ -67,6 +69,11 @@ pub struct Web {
 pub struct DeviceConfig {
     /// Used in MQTT topics and the web interface; the IEEE address when unset.
     pub name: Option<String>,
+    /// Groups the device in the web interface.
+    pub room: Option<String>,
+    /// Labels for the channels of a multi-channel device in the web interface.
+    #[serde(default)]
+    pub channels: BTreeMap<String, String>,
 }
 
 fn default_base_topic() -> String {
@@ -118,12 +125,16 @@ impl Config {
         Ok(())
     }
 
-    /// The configured name of a device, if any.
-    pub fn device_name(&self, ieee: Eui64) -> Option<&str> {
+    pub fn device(&self, ieee: Eui64) -> Option<&DeviceConfig> {
         self.devices
             .iter()
             .find(|(key, _)| key.parse::<Eui64>().ok() == Some(ieee))
-            .and_then(|(_, d)| d.name.as_deref())
+            .map(|(_, d)| d)
+    }
+
+    /// The configured name of a device, if any.
+    pub fn device_name(&self, ieee: Eui64) -> Option<&str> {
+        self.device(ieee).and_then(|d| d.name.as_deref())
     }
 
     /// Where device state is kept: `state`, or `state.json` next to the database.
@@ -172,6 +183,8 @@ listen = "0.0.0.0:8080"
 
 [devices."0xa4c1380123456789"]
 name = "Living room dimmer"
+room = "Living room"
+channels = { l1 = "Ceiling", l2 = "Wall lamp" }
 "#;
 
     #[test]
@@ -199,6 +212,11 @@ name = "Living room dimmer"
             config.device_name("0xa4c1380000000001".parse().unwrap()),
             None
         );
+        let dimmer = config
+            .device("0xa4c1380123456789".parse().unwrap())
+            .unwrap();
+        assert_eq!(dimmer.room.as_deref(), Some("Living room"));
+        assert_eq!(dimmer.channels["l2"], "Wall lamp");
         assert_eq!(
             config.state_path(),
             Some(PathBuf::from("/var/lib/z2m-rs/state.json"))

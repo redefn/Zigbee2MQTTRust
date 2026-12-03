@@ -13,6 +13,7 @@ mod listen;
 mod mqtt;
 mod permit_join;
 mod state;
+mod web;
 mod zcl_request;
 
 /// Wait for the coordinator to report it is running after ZDO_STARTUP_FROM_APP.

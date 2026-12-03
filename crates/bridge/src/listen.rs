@@ -54,13 +54,20 @@ pub async fn listen(
             tracing::info!(ieee = %device.ieee_addr, state = %show(state), "last known state");
         }
     }
-    let (mqtt, requests) = match &config.mqtt {
-        Some(mqtt) => {
-            let (publisher, requests) = crate::mqtt::start(mqtt)?;
-            (Some(publisher), Some(requests))
-        }
-        None => (None, None),
+    let (requests_tx, requests) = mpsc::channel(64);
+    let mqtt = match &config.mqtt {
+        Some(mqtt) => Some(crate::mqtt::start(mqtt, requests_tx.clone())?),
+        None => None,
     };
+    let web = match &config.web {
+        Some(web) => {
+            let shared = crate::web::Shared::new(requests_tx.clone());
+            crate::web::serve(web.listen, shared.clone()).await?;
+            Some(shared)
+        }
+        None => None,
+    };
+    drop(requests_tx);
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     let mut bridge = Bridge {
         client: client.clone(),
@@ -73,10 +80,12 @@ pub async fn listen(
         seen: Duplicates::default(),
         interviewing: HashSet::new(),
         mqtt,
+        web,
         dirty: HashSet::new(),
         done: done_tx,
         permit_join: None,
     };
+    bridge.web_devices();
     let result = bridge.run(done_rx, requests).await;
     bridge.stop().await;
     result
@@ -105,6 +114,7 @@ struct Bridge<'a> {
     seen: Duplicates,
     interviewing: HashSet<Eui64>,
     mqtt: Option<Publisher>,
+    web: Option<std::sync::Arc<crate::web::Shared>>,
     /// Devices whose state changed since it was last published.
     dirty: HashSet<Eui64>,
     done: mpsc::UnboundedSender<Done>,
@@ -116,7 +126,7 @@ impl Bridge<'_> {
     async fn run(
         &mut self,
         mut done: mpsc::UnboundedReceiver<Done>,
-        mut requests: Option<mpsc::Receiver<Request>>,
+        mut requests: mpsc::Receiver<Request>,
     ) -> anyhow::Result<()> {
         let mut events = self.client.subscribe();
         self.refresh_all();
@@ -146,7 +156,7 @@ impl Bridge<'_> {
                 }
                 _ = publish.tick() => self.publish_dirty().await,
                 Some(done) = done.recv() => self.on_done(done).await?,
-                Some(request) = next(&mut requests) => self.on_request(request).await,
+                Some(request) = requests.recv() => self.on_request(request).await,
                 frame = events.recv() => match frame {
                     Ok(frame) => self.on_frame(frame).await?,
                     Err(RecvError::Lagged(missed)) => {
@@ -214,16 +224,42 @@ impl Bridge<'_> {
     }
 
     async fn publish_dirty(&mut self) {
-        let Some(mqtt) = self.mqtt.clone() else {
-            self.dirty.clear();
-            return;
-        };
         for ieee in std::mem::take(&mut self.dirty) {
-            if let Some(state) = self.store.get(ieee) {
+            let Some(state) = self.store.get(ieee) else {
+                continue;
+            };
+            if let Some(web) = &self.web {
+                web.set_state(ieee, state);
+            }
+            if let Some(mqtt) = &self.mqtt {
                 mqtt.publish_json(&self.topic(ieee), &Json::Object(state.clone()), true)
                     .await;
             }
         }
+    }
+
+    /// Hands the web interface the device list, after start and after a change.
+    fn web_devices(&self) {
+        let Some(web) = &self.web else { return };
+        let views = self
+            .db
+            .iter()
+            .flat_map(|db| db.devices())
+            .filter(|d| d.device_type != crate::database::DeviceType::Coordinator)
+            .map(|d| {
+                let config = self.config.device(d.ieee_addr);
+                crate::web::DeviceView {
+                    ieee: d.ieee_addr,
+                    name: self.topic(d.ieee_addr),
+                    room: config.and_then(|c| c.room.clone()),
+                    def: control::definition(d),
+                    model_id: d.model_id.clone(),
+                    labels: config.map(|c| c.channels.clone()).unwrap_or_default(),
+                    state: self.store.get(d.ieee_addr).cloned().unwrap_or_default(),
+                }
+            })
+            .collect();
+        web.set_devices(views);
     }
 
     async fn publish_devices(&self) {
@@ -277,6 +313,9 @@ impl Bridge<'_> {
                     tracing::debug!(%ieee, state = %show(state), "device state updated");
                 }
                 if reply && !errors.is_empty() {
+                    if let Some(web) = &self.web {
+                        web.error(format!("{}: {}", self.topic(ieee), errors.join("; ")));
+                    }
                     if let Some(mqtt) = &self.mqtt {
                         let topic = format!("{}/error", self.topic(ieee));
                         mqtt.publish_json(&topic, &json!({"errors": errors}), false)
@@ -298,6 +337,7 @@ impl Bridge<'_> {
                         data["supported"] = supported.into();
                         self.event("device_interview", data).await;
                         self.publish_devices().await;
+                        self.web_devices();
                     }
                     (Ok(_), None) => {}
                     (Err(err), _) => {
@@ -336,7 +376,7 @@ impl Bridge<'_> {
     async fn device_request(&mut self, topic: &str, payload: &[u8], set: bool) {
         let found = self.db.as_ref().and_then(|db| {
             db.devices()
-                .find(|d| self.topic(d.ieee_addr) == topic)
+                .find(|d| self.topic(d.ieee_addr) == topic || d.ieee_addr.to_string() == topic)
                 .cloned()
         });
         let message = std::str::from_utf8(payload)
@@ -383,6 +423,9 @@ impl Bridge<'_> {
 
     async fn reply_error(&self, topic: &str, error: &str) {
         tracing::warn!(topic, error, "device request refused");
+        if let Some(web) = &self.web {
+            web.error(format!("{topic}: {error}"));
+        }
         if let Some(mqtt) = &self.mqtt {
             mqtt.publish_json(
                 &format!("{topic}/error"),
@@ -603,14 +646,6 @@ impl Bridge<'_> {
                 "cluster command from device"
             ),
         }
-    }
-}
-
-/// The next request, or never without MQTT.
-async fn next(requests: &mut Option<mpsc::Receiver<Request>>) -> Option<Request> {
-    match requests {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
     }
 }
 

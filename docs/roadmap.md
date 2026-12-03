@@ -177,12 +177,26 @@ The broker on the Pi Zero listens on localhost only, which is enough once z2m-rs
 
 ### 3.4 Web interface
 
-- `axum` on the same tokio runtime; HTML rendered on the server with `askama`, updated with htmx. Live state
-  arrives over Server-Sent Events and swaps the changed device tile. htmx and CSS are embedded in the binary: no
-  Node toolchain in the build.
-- Screens from the Claude Design mock-up that need only the bridge: devices list with on/off and brightness
-  (slider sends with `delay:300ms`), device detail with its settings, permit join. Floor plan, scenes and
-  automations move to phase 5; the floor plan editor will be a small plain-JS island.
+Done. With `[web] listen = "0.0.0.0:8080"`, `--listen` serves the interface from the Claude Design mock-up's home
+screen and device panel (colours, tiles, bottom sheet, Polish labels):
+
+- `axum` on the bridge's tokio runtime, HTML from `askama` templates (`crates/bridge/templates`), htmx 2.0.4
+  and a 40-line `static/app.js` embedded in the binary: no Node toolchain, no external fonts or CDN, so it works
+  on a network without internet.
+- Home: devices grouped by `room` from the configuration, one tile per channel (labels from `channels`), a tap on
+  the icon toggles, "Zgaś" turns off a room, "Dodaj urządzenie" opens joining for 2 minutes.
+- Channel panel: on/off, brightness slider (sent 300 ms after the last move) and presets, the channel's settings
+  (limits, power-on behaviour where the endpoint has it), link quality, model and IEEE. `/#<ieee>/<channel>` opens
+  it directly, e.g. as a phone bookmark.
+- Commands go through the same requests as MQTT. Changes reach open pages over Server-Sent Events as HTML
+  fragments replacing elements by id; a control being moved is not replaced under the finger, and a page that
+  lost the connection reloads when it is back. Errors show as a toast.
+- Checked on the real dimmer: tiles and panel rendered (screenshots at phone size), on at 39 %, refused value
+  shown, room off, restored afterwards.
+
+Not done: scenes, floor plan, sensors and the phone tab bar of the mock-up (phase 5); renaming devices and
+assigning rooms from the page (configuration file only); authentication (the interface trusts the local
+network).
 
 ### 3.5 Availability
 
