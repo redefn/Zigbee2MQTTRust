@@ -37,7 +37,13 @@ impl ZclClient {
         }
     }
 
-    /// Runs one converter request. Returns the attributes a read returned, so
+    #[cfg(test)]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Runs one request. Returns the attributes a read returned, so
     /// they can go through `from_zigbee`; commands and writes return none.
     pub async fn execute(
         &self,

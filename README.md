@@ -55,8 +55,12 @@ z2m-rs --coordinator tcp://slzb-06.local:6638 --start --database ./database.db \
   --device 0x1a2b --get '{"state_l2":"","brightness_l2":""}'
 
 # Reads Zigbee2MQTT's device database; --listen logs the state of supported devices as they report it
-# ({"state_l1":"ON","brightness_l1":128,...}) and saves address changes.
+# ({"state_l1":"ON","brightness_l1":128,...}), saves address changes, and interviews, configures and adds
+# devices that join. Add --permit-join 60 to let new devices in.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start --listen --database ./database.db
+
+# Interviews a known device again and logs what differs from its database record. Changes nothing.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --start --database ./database.db --interview 0x1a2b
 ```
 
 `--database` takes Zigbee2MQTT's `database.db` and writes it back in the same format (unchanged records stay byte
