@@ -9,14 +9,11 @@ use zcl::types::Value;
 
 use crate::{brightness, brightness_to_level, level_to_brightness, Plan, Request, State};
 
-/// Tuya switch type attribute on Level Control.
-const TUYA_SWITCH_TYPE: u16 = 0xFC02;
 /// Tuya power-on behaviour attribute on On/Off.
 const TUYA_POWER_ON: u16 = on_off::attr::TUYA_POWER_ON_STATE;
 /// Transition sent with Tuya's move-to-level command, as upstream sends it.
 const TUYA_TRANSITION: u16 = 100;
 
-const SWITCH_TYPES: [(&str, u8); 3] = [("momentary", 0), ("toggle", 1), ("state", 2)];
 const POWER_ON: [(&str, u8); 3] = [("off", 0), ("on", 1), ("previous", 2)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +23,6 @@ pub enum Feature {
     TuyaDimmer,
     /// `min_brightness`, `max_brightness` (0–254): Tuya attributes 0xFC03/0xFC04.
     TuyaBrightnessLimits,
-    /// `switch_type`: momentary, toggle or state (wall switch wiring).
-    TuyaSwitchType,
     /// `power_on_behavior`: off, on or previous after a power cut.
     TuyaPowerOnBehavior,
 }
@@ -90,7 +85,6 @@ impl Feature {
         match self {
             Feature::TuyaDimmer => &["state", "brightness"],
             Feature::TuyaBrightnessLimits => &["min_brightness", "max_brightness"],
-            Feature::TuyaSwitchType => &["switch_type"],
             Feature::TuyaPowerOnBehavior => &["power_on_behavior"],
         }
     }
@@ -122,11 +116,6 @@ impl Feature {
                     level(attributes, level_control::attr::TUYA_MAX_LEVEL)
                         .map(|v| ("max_brightness", v)),
                 );
-            }
-            (Feature::TuyaSwitchType, level_control::ID) => {
-                let name =
-                    attr(attributes, TUYA_SWITCH_TYPE).and_then(|v| name_of(&SWITCH_TYPES, v));
-                out.extend(name.map(|n| ("switch_type", json!(n))));
             }
             (Feature::TuyaPowerOnBehavior, on_off::ID) => {
                 let name = attr(attributes, TUYA_POWER_ON).and_then(|v| name_of(&POWER_ON, v));
@@ -160,17 +149,6 @@ impl Feature {
                 }
                 Ok(plan)
             }
-            Feature::TuyaSwitchType => {
-                let value = &fields["switch_type"];
-                let v = value_of(&SWITCH_TYPES, value, "switch_type")?;
-                Ok(Plan {
-                    requests: vec![write(level_control::ID, TUYA_SWITCH_TYPE, Value::Uint8(v))],
-                    state: State::from_iter([(
-                        "switch_type".into(),
-                        json!(SWITCH_TYPES[v as usize].0),
-                    )]),
-                })
-            }
             Feature::TuyaPowerOnBehavior => {
                 let value = &fields["power_on_behavior"];
                 let v = value_of(&POWER_ON, value, "power_on_behavior")?;
@@ -196,7 +174,6 @@ impl Feature {
             (Feature::TuyaBrightnessLimits, _) => {
                 read(level_control::ID, level_control::attr::TUYA_MAX_LEVEL)
             }
-            (Feature::TuyaSwitchType, _) => read(level_control::ID, TUYA_SWITCH_TYPE),
             (Feature::TuyaPowerOnBehavior, _) => read(on_off::ID, TUYA_POWER_ON),
         }]
     }

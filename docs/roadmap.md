@@ -111,8 +111,10 @@ configure of already known devices is not re-run when a definition's `configure_
 Done for the MVP device, with these decisions:
 
 - Definitions are Rust data (`crates/devices/src/definitions.rs`) instead of TOML: one device does not justify a
-  parser in the binary. A definition lists features (`TuyaDimmer`, `TuyaBrightnessLimits`, `TuyaSwitchType`,
-  `TuyaPowerOnBehavior`); each owns its state fields, decodes reports and plans set/get requests.
+  parser in the binary. A definition lists features (`TuyaDimmer`, `TuyaBrightnessLimits`,
+  `TuyaPowerOnBehavior`) with the endpoints that have them; each owns its state fields, decodes reports and plans
+  set/get requests. On the `_TZ3210_pagajpog`, power-on behaviour exists on endpoint 1 only (it applies to the
+  whole device) and upstream's switch type (0xFC02) on neither, so it is not offered.
 - State model: every field of a multi-endpoint device carries its channel (`state_l1`, `min_brightness_l2`);
   keys without a channel go to the first endpoint and come back suffixed. Brightness is 0–254 in both
   directions. Invalid values are refused, never coerced.
@@ -135,14 +137,24 @@ measured and recorded here.
 
 ### 3.1 Configuration
 
-Own TOML file: MQTT (server, user, password, base topic, client id), serial port, database path, device names,
-web listen address. Device names can be imported once from Z2M's `configuration.yaml`.
+Done. `--config <file>` (TOML, `deploy/config.example.toml`): coordinator, database, state file, `[mqtt]`,
+`[web]`, and device names under `[devices."<ieee>"]`. Flags override the file. Unknown keys and invalid names
+(empty, with `/`, `#` or `+`, or duplicated) are refused. Names are not imported from Z2M's `configuration.yaml`:
+with one device, writing it by hand is simpler than a YAML parser in the binary.
 
 ### 3.2 Daemon and state
 
-- Long-running main loop with a systemd unit (`Restart=always`): listen, interview new devices, keep each
-  device's state from reports and acknowledged commands, persist it across restarts.
-- One internal channel of state changes feeds both MQTT and the web interface.
+Done for what exists so far:
+
+- `--start --listen` is the long-running mode; `deploy/z2m-rs.service` runs it under systemd (`Restart=always`,
+  own user, `StateDirectory=/var/lib/z2m-rs`). Losing the coordinator connection ends the process and systemd
+  restarts it.
+- Device state from reports and reads goes to `state.json` (next to the database by default): written at most
+  once a minute and on Ctrl-C/SIGTERM, never for a link quality change alone, to spare the SD card.
+- At start every field of every supported device is read, since the kept state may be stale after a power cut.
+  Checked on hardware: state restored, re-read, saved on SIGTERM, database untouched.
+- Still to come with 3.3: one internal channel of state changes feeding MQTT and the web interface, and applying
+  acknowledged `/set` commands to the kept state.
 
 ### 3.3 MQTT
 

@@ -119,6 +119,20 @@ pub async fn set(
     Ok(())
 }
 
+/// Reads every field of every channel of a device. Fields the device does
+/// not answer are left out.
+pub async fn read_all(zcl: &ZclClient, device: &Device, def: &Definition) -> State {
+    let message: State = def
+        .fields()
+        .into_iter()
+        .map(|(field, _)| (field, Json::Null))
+        .collect();
+    let mut state = State::new();
+    let steps = def.plan_get(&message, default_endpoint(device));
+    run_steps(zcl, device.nwk_addr, def, steps, &mut state).await;
+    state
+}
+
 pub async fn get(
     zcl: &ZclClient,
     db: &Database,

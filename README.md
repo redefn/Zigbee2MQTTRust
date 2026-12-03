@@ -75,6 +75,13 @@ it (avahi with `libnss-mdns`); elsewhere install `libnss-mdns`. In Docker, `.loc
 `--network host` and `libnss-mdns` in the image, so use the IP there. A DHCP reservation for the adapter on the
 router is a good fallback either way.
 
+## Running as a service
+
+`deploy/config.example.toml` documents the configuration file (`--config`; flags override it) and
+`deploy/z2m-rs.service` runs `z2m-rs --config /etc/z2m-rs/config.toml --start --listen` under systemd, with install
+steps in its header. Device state is kept in `state.json` next to the database and read again from the devices at
+start.
+
 Set `RUST_LOG=znp=trace` to see every frame. USB adapters take a device path instead,
 e.g. `--coordinator /dev/ttyUSB0`.
 

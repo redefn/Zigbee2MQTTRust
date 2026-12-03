@@ -1,0 +1,32 @@
+# systemd unit for z2m-rs. Install:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin z2m-rs
+#   sudo install -m 755 z2m-rs /usr/local/bin/
+#   sudo install -D -m 640 -g z2m-rs config.toml /etc/z2m-rs/config.toml
+#   sudo install -m 644 z2m-rs.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now z2m-rs
+# Logs: journalctl -u z2m-rs -f
+
+[Unit]
+Description=z2m-rs Zigbee bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=z2m-rs
+ExecStart=/usr/local/bin/z2m-rs --config /etc/z2m-rs/config.toml --start --listen
+# The process ends when the coordinator connection drops (adapter restart,
+# Wi-Fi outage); systemd starts it again.
+Restart=always
+RestartSec=10
+# /var/lib/z2m-rs, for database.db and state.json.
+StateDirectory=z2m-rs
+# USB adapters (/dev/ttyUSB0) belong to this group.
+SupplementaryGroups=dialout
+Environment=RUST_LOG=info
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

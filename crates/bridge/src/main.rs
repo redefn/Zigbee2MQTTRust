@@ -4,12 +4,14 @@ use anyhow::{bail, Context};
 use clap::Parser;
 use znp::{mt, Client, Subsystem};
 
+mod config;
 mod control;
 mod database;
 mod describe;
 mod interview;
 mod listen;
 mod permit_join;
+mod state;
 mod zcl_request;
 
 /// Wait for the coordinator to report it is running after ZDO_STARTUP_FROM_APP.
@@ -22,8 +24,12 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 )]
 struct Args {
     /// `tcp://slzb-06.local:6638` (mDNS name or IP) or a serial device such as /dev/ttyUSB0.
+    /// Configuration file (TOML); flags override its values.
+    #[arg(long, value_name = "PATH", env = "Z2M_CONFIG")]
+    config: Option<std::path::PathBuf>,
+    /// `tcp://host:port` or a serial device path.
     #[arg(long, env = "Z2M_COORDINATOR")]
-    coordinator: String,
+    coordinator: Option<String>,
     /// Start the network stored in the adapter and register endpoint 1.
     /// Without it z2m-rs only reads the coordinator state and changes nothing.
     #[arg(long)]
@@ -41,11 +47,11 @@ struct Args {
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(1..=254))]
     permit_join: Option<u8>,
     /// Device for --set and --get: IEEE address (0x and 16 hex digits) or network address.
-    #[arg(long, value_name = "ADDR", requires = "database")]
+    #[arg(long, value_name = "ADDR")]
     device: Option<String>,
     /// Interviews a device from the database again and shows what differs from
     /// its record; changes nothing.
-    #[arg(long, value_name = "ADDR", requires = "database")]
+    #[arg(long, value_name = "ADDR")]
     interview: Option<String>,
     /// Send a Zigbee2MQTT `/set` message to --device, e.g. '{"state_l1":"ON","brightness_l1":128}'.
     #[arg(long, value_name = "JSON", requires = "device")]
@@ -58,6 +64,9 @@ struct Args {
     /// in development, never the file of a Zigbee2MQTT that still runs.
     #[arg(long, value_name = "PATH", env = "Z2M_DATABASE")]
     database: Option<std::path::PathBuf>,
+    /// Where `--listen` keeps device state; `state.json` next to the database by default.
+    #[arg(long, value_name = "PATH", env = "Z2M_STATE")]
+    state: Option<std::path::PathBuf>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -68,22 +77,36 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), coordinator = %args.coordinator, "z2m-rs starting");
+    let config = match &args.config {
+        Some(path) => config::Config::load(path)?,
+        None => config::Config::default(),
+    };
+    let coordinator = args
+        .coordinator
+        .clone()
+        .or_else(|| config.coordinator.clone())
+        .context(
+            "no coordinator: pass --coordinator or set `coordinator` in the configuration file",
+        )?;
+    let database = args.database.clone().or_else(|| config.database.clone());
+    if (args.device.is_some() || args.interview.is_some()) && database.is_none() {
+        bail!("--device and --interview need a database: pass --database or set `database` in the configuration file");
+    }
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), %coordinator, "z2m-rs starting");
 
-    let db = args
-        .database
+    let db = database
         .as_ref()
         .map(|path| {
             database::Database::load(path).with_context(|| format!("loading {}", path.display()))
         })
         .transpose()?;
     if let Some(db) = &db {
-        log_devices(db);
+        log_devices(db, &config);
     }
 
-    let io = znp::transport::connect(&args.coordinator)
+    let io = znp::transport::connect(&coordinator)
         .await
-        .with_context(|| format!("connecting to {}", args.coordinator))?;
+        .with_context(|| format!("connecting to {coordinator}"))?;
     let (client, io_task) = Client::spawn(io);
 
     let capabilities = mt::ping(&client).await.context(
@@ -186,7 +209,13 @@ async fn main() -> anyhow::Result<()> {
                 permit_join::close(&client).await
             }));
         }
-        let listened = listen::listen(&client, db, device.ieee).await;
+        let state_path = args
+            .state
+            .clone()
+            .or_else(|| config.state_path())
+            .or_else(|| database.as_ref().map(|db| db.with_file_name("state.json")));
+        let store = state::StateStore::load(state_path)?;
+        let listened = listen::listen(&client, db, device.ieee, store, &config).await;
         if let Some(closer) = closer {
             if closer.is_finished() {
                 closer.await??;
@@ -205,7 +234,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn log_devices(db: &database::Database) {
+fn log_devices(db: &database::Database, config: &config::Config) {
     let devices: Vec<_> = db
         .devices()
         .filter(|d| d.device_type != database::DeviceType::Coordinator)
@@ -214,6 +243,7 @@ fn log_devices(db: &database::Database) {
     for device in devices {
         tracing::info!(
             ieee = %device.ieee_addr,
+            name = config.device_name(device.ieee_addr).unwrap_or("-"),
             nwk_addr = format!("0x{:04x}", device.nwk_addr),
             kind = ?device.device_type,
             model = device.model_id.as_deref().unwrap_or("?"),
