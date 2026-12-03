@@ -75,6 +75,20 @@ it (avahi with `libnss-mdns`); elsewhere install `libnss-mdns`. In Docker, `.loc
 `--network host` and `libnss-mdns` in the image, so use the IP there. A DHCP reservation for the adapter on the
 router is a good fallback either way.
 
+## MQTT
+
+With an `[mqtt]` section in the configuration file, `--listen` publishes each device's state on
+`<base_topic>/<name>` (retained) and takes commands on `<name>/set` and `<name>/get`:
+
+```sh
+mosquitto_sub -t 'z2m-rs/#' -v
+mosquitto_pub -t 'z2m-rs/Living room dimmer/set' -m '{"state_l1":"ON","brightness_l1":128}'
+mosquitto_pub -t 'z2m-rs/bridge/request/permit_join' -m '{"time":60}'
+```
+
+Errors come back on `<name>/error`; `bridge/devices`, `bridge/event` and `bridge/state` describe the bridge. All
+topics are listed in `crates/bridge/src/mqtt.rs`.
+
 ## Running as a service
 
 `deploy/config.example.toml` documents the configuration file (`--config`; flags override it) and

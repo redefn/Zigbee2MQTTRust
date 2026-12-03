@@ -9,14 +9,15 @@ database = "/var/lib/z2m-rs/database.db"
 # Device state kept across restarts; defaults to state.json next to the database.
 # state = "/var/lib/z2m-rs/state.json"
 
-# Used from phase 3.3 (MQTT) and 3.4 (web interface).
-# [mqtt]
-# server = "mqtt://localhost:1883"
+# MQTT broker; topics are <base_topic>/<device name>, /set, /get and <base_topic>/bridge/...
+[mqtt]
+server = "mqtt://localhost:1883"
 # user = "z2m-rs"
 # password = "change-me"
 # base_topic = "z2m-rs"
 # client_id = "z2m-rs"
-#
+
+# Web interface, from phase 3.4.
 # [web]
 # listen = "0.0.0.0:8080"
 

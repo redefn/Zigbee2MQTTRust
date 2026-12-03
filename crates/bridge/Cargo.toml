@@ -20,6 +20,7 @@ devices = { path = "../devices" }
 zcl = { path = "../zcl" }
 znp = { path = "../znp" }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+rumqttc = { version = "0.25.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
