@@ -1,16 +1,12 @@
-//! Definitions, ported from zigbee-herdsman-converters `src/devices/*.ts`.
+//! Definitions. Fingerprints and configure steps follow
+//! zigbee-herdsman-converters `src/devices/*.ts`.
 
-use crate::{Definition, Fingerprint, Fz, Tz};
+use crate::{Configure, Definition, Feature, Fingerprint};
 
 pub(crate) static ALL: &[&Definition] = &[&TS110E_2GANG_2];
 
-/// `TS110E_2gang_2` in `src/devices/tuya.ts`: on/off on the standard On/Off
-/// cluster, brightness through Tuya's Level Control extensions.
-///
-/// Not ported: `tz.light_brightness_move` (`brightness_move`, not exposed by
-/// the device) and the white label entry. `configure` (bind On/Off and Level
-/// Control of endpoint 1 to the coordinator, report On/Off) comes with the
-/// interview.
+/// Tuya two-channel dimmer, `TS110E_2gang_2` upstream: on/off on the standard
+/// On/Off cluster, brightness through Tuya's Level Control extensions.
 pub(crate) static TS110E_2GANG_2: Definition = Definition {
     model: "TS110E_2gang_2",
     vendor: "Tuya",
@@ -26,16 +22,19 @@ pub(crate) static TS110E_2GANG_2: Definition = Definition {
         ],
     }],
     endpoints: &[("l1", 1), ("l2", 2)],
-    multi_endpoint: true,
-    from_zigbee: &[
-        Fz::Ts110e,
-        Fz::Ts110eSwitchType,
-        Fz::PowerOnBehavior1,
-        Fz::OnOff,
+    features: &[
+        Feature::TuyaDimmer,
+        Feature::TuyaBrightnessLimits,
+        Feature::TuyaSwitchType,
+        Feature::TuyaPowerOnBehavior,
     ],
-    to_zigbee: &[
-        Tz::Ts110eOnOffBrightness,
-        Tz::Ts110eOptions,
-        Tz::PowerOnBehavior1,
+    configure: &[
+        Configure::TuyaMagicPacket,
+        Configure::Bind {
+            endpoint: 1,
+            clusters: &[0x0006, 0x0008],
+        },
+        Configure::ReportOnOff { endpoint: 1 },
     ],
+    configure_key: 1,
 };

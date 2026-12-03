@@ -212,7 +212,7 @@ fn handle(
                     ?command,
                     "frame from device"
                 );
-                // Zigbee2MQTT publishes the whole state with the frame's link quality.
+                // The whole state is logged with the frame's link quality.
                 let state = states.entry(device.ieee_addr).or_default();
                 state.extend(fields.clone());
                 state.insert("linkquality".into(), msg.link_quality.into());

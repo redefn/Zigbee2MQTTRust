@@ -1,5 +1,4 @@
-//! Sends ZCL requests to a device endpoint and waits for the answer, the way
-//! zigbee-herdsman's `Endpoint.command`, `write` and `read` do.
+//! Sends ZCL requests to a device endpoint and waits for the answer.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -14,7 +13,7 @@ use znp::af::{Address, Af, DataRequest, IncomingMsg};
 use znp::client::wait_for;
 use znp::Client;
 
-/// zigbee-herdsman's default ZCL request timeout.
+/// How long a device has to answer a ZCL request.
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The coordinator's endpoint registered with `--start`.
@@ -66,6 +65,11 @@ impl ZclClient {
                 zcl::Frame::global(seq, &GlobalCommand::WriteAttributes(attributes.clone()))?,
                 zcl::global::id::WRITE_ATTRIBUTES_RESPONSE,
             ),
+            Request::ConfigureReporting { cluster, configs } => (
+                *cluster,
+                zcl::Frame::global(seq, &GlobalCommand::ConfigureReporting(configs.clone()))?,
+                zcl::global::id::CONFIGURE_REPORTING_RESPONSE,
+            ),
             Request::Read {
                 cluster,
                 attributes,
@@ -83,7 +87,8 @@ impl ZclClient {
             GlobalCommand::DefaultResponse { status, .. }
                 if expected == zcl::global::id::DEFAULT_RESPONSE =>
             {
-                // herdsman does not check the status of a command's Default Response.
+                // Logged only: not yet seen on hardware whether devices answer
+                // working commands with an error status.
                 if !status.is_success() {
                     tracing::warn!(?status, "device answered the command with an error status");
                 }
@@ -96,6 +101,14 @@ impl ZclClient {
                 None => Ok(vec![]),
                 Some(first) => bail!(
                     "write failed: attribute 0x{:04x} {:?}",
+                    first.attribute,
+                    first.status
+                ),
+            },
+            GlobalCommand::ConfigureReportingResponse(failed) => match failed.first() {
+                None => Ok(vec![]),
+                Some(first) => bail!(
+                    "configure reporting failed: attribute 0x{:04x} {:?}",
                     first.attribute,
                     first.status
                 ),

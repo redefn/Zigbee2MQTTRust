@@ -1,5 +1,5 @@
-//! `--device <addr> --set <json>` and `--get <json>`: the CLI form of
-//! Zigbee2MQTT's `<device>/set` and `<device>/get` topics.
+//! `--device <addr> --set <json>` and `--get <json>`: change or read device
+//! state fields, e.g. `{"state_l1":"ON","brightness_l1":128}`.
 
 use anyhow::{bail, Context};
 use devices::{Definition, Request, State, Step};
@@ -39,9 +39,9 @@ fn parse_message(text: &str) -> anyhow::Result<State> {
     }
 }
 
-/// Sends the requests of each step. A failed step is logged and skipped, as
-/// Zigbee2MQTT does; the state of successful steps is applied optimistically
-/// and attributes that were read go through `from_zigbee`.
+/// Sends the requests of each step. A failed step is logged and skipped; the
+/// state of successful steps is applied (the device sends no report after a
+/// command) and attributes that were read go through `from_zigbee`.
 pub async fn run_steps(
     zcl: &ZclClient,
     addr: u16,
@@ -53,7 +53,7 @@ pub async fn run_steps(
         let plan = match step.result {
             Ok(plan) => plan,
             Err(err) => {
-                tracing::error!(key = step.key, %err, "not sent");
+                tracing::error!(keys = ?step.keys, %err, "not sent");
                 continue;
             }
         };
@@ -67,7 +67,7 @@ pub async fn run_steps(
                     }
                 }
                 Err(err) => {
-                    tracing::error!(key = step.key, "{err:#}");
+                    tracing::error!(keys = ?step.keys, "{err:#}");
                     failed = true;
                     break;
                 }
@@ -91,27 +91,20 @@ pub async fn set(
     let addr = device.nwk_addr;
     let endpoint = default_endpoint(device);
 
-    // Zigbee2MQTT converts against the device's current state, which it keeps
-    // from reports. This process has none yet, so it reads the attributes behind
-    // the keys being set, and each channel's on/off state, first.
-    let mut refresh = message.clone();
+    // A brightness on a channel that is off needs On first, so read the
+    // on/off state of every channel the message touches.
+    let mut refresh = State::new();
     for key in message.keys() {
-        if let Some((_, name)) = key
+        let channel = key
             .rsplit_once('_')
-            .filter(|(_, n)| def.endpoint_id(n).is_some())
-        {
-            refresh.insert(format!("state_{name}"), Json::Null);
-        }
+            .map(|(_, n)| n)
+            .filter(|n| def.endpoint_id(n).is_some())
+            .or_else(|| def.endpoint_name(endpoint));
+        let field = channel.map_or("state".to_string(), |n| format!("state_{n}"));
+        refresh.insert(field, Json::Null);
     }
     let mut state = State::new();
-    run_steps(
-        zcl,
-        addr,
-        def,
-        def.plan_get(&refresh, &state, endpoint),
-        &mut state,
-    )
-    .await;
+    run_steps(zcl, addr, def, def.plan_get(&refresh, endpoint), &mut state).await;
     tracing::info!(state = %Json::Object(state.clone()), "current state");
 
     run_steps(
@@ -135,7 +128,7 @@ pub async fn get(
     let (device, def) = supported(db, device)?;
     let message = parse_message(message)?;
     let mut state = State::new();
-    let steps = def.plan_get(&message, &state, default_endpoint(device));
+    let steps = def.plan_get(&message, default_endpoint(device));
     run_steps(zcl, device.nwk_addr, def, steps, &mut state).await;
     tracing::info!(ieee = %device.ieee_addr, model = def.model, state = %Json::Object(state), "state");
     Ok(())

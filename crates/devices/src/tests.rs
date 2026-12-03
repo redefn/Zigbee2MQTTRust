@@ -3,6 +3,9 @@ use zcl::types::Value;
 
 use super::*;
 
+const ON_OFF: u16 = 0x0006;
+const LEVEL: u16 = 0x0008;
+
 fn ts110e() -> &'static Definition {
     find("TS110E", "_TZ3210_pagajpog").unwrap()
 }
@@ -20,8 +23,32 @@ fn only_plan(steps: Vec<Step>) -> (u8, Plan) {
     (step.endpoint, step.result.unwrap())
 }
 
-const LEVEL: u16 = 0x0008;
-const ON_OFF: u16 = 0x0006;
+fn on() -> Request {
+    Request::Command {
+        cluster: ON_OFF,
+        command: 0x01,
+        payload: vec![],
+    }
+}
+
+fn off() -> Request {
+    Request::Command {
+        cluster: ON_OFF,
+        command: 0x00,
+        payload: vec![],
+    }
+}
+
+/// Tuya move-to-level with the transition upstream sends (100).
+fn level(level: u16) -> Request {
+    let mut payload = level.to_le_bytes().to_vec();
+    payload.extend_from_slice(&[100, 0]);
+    Request::Command {
+        cluster: LEVEL,
+        command: 0xF0,
+        payload,
+    }
+}
 
 #[test]
 fn finds_definition_by_fingerprint() {
@@ -31,227 +58,198 @@ fn finds_definition_by_fingerprint() {
 }
 
 #[test]
-fn level_reports_use_tuya_scaling() {
-    let def = ts110e();
-    // 500/1000 → 127.5, rounded up as Math.round does.
-    let state = def.from_zigbee(1, LEVEL, &[(0xF000, Value::Uint16(500))]);
-    assert_eq!(state, obj(json!({"brightness_l1": 128})));
-    // Minimum and maximum carry no endpoint name upstream.
-    let state = def.from_zigbee(
-        2,
-        LEVEL,
-        &[
-            (0xFC03, Value::Uint16(350)),
-            (0xFC04, Value::Uint16(1000)),
-            (0xF000, Value::Uint16(343)),
-        ],
-    );
-    assert_eq!(
-        state,
-        obj(json!({"min_brightness": 90, "max_brightness": 255, "brightness_l2": 87}))
-    );
-    let state = def.from_zigbee(1, LEVEL, &[(0xFC03, Value::Uint16(311))]);
-    assert_eq!(state, obj(json!({"min_brightness": 80})));
+fn brightness_scale_round_trips() {
+    for b in 0..=254u8 {
+        assert_eq!(level_to_brightness(brightness_to_level(b)), b);
+    }
+    assert_eq!(brightness_to_level(254), 1000);
+    assert_eq!(level_to_brightness(1000), 254);
+    assert_eq!(level_to_brightness(500), 127);
+    assert_eq!(level_to_brightness(5000), 254);
 }
 
 #[test]
-fn on_off_power_on_and_switch_type_reports() {
+fn reports_become_channel_fields() {
     let def = ts110e();
     assert_eq!(
-        def.from_zigbee(2, ON_OFF, &[(0x0000, Value::Bool(true))]),
-        obj(json!({"state_l2": "ON"}))
+        def.from_zigbee(1, LEVEL, &[(0xF000, Value::Uint16(504))]),
+        obj(json!({"brightness_l1": 128}))
+    );
+    assert_eq!(
+        def.from_zigbee(
+            2,
+            LEVEL,
+            &[(0xFC03, Value::Uint16(350)), (0xFC04, Value::Uint16(1000))]
+        ),
+        obj(json!({"min_brightness_l2": 89, "max_brightness_l2": 254}))
     );
     assert_eq!(
         def.from_zigbee(
             1,
             ON_OFF,
-            &[(0x0000, Value::Bool(false)), (0x8002, Value::Enum8(2))]
+            &[(0x0000, Value::Bool(true)), (0x8002, Value::Enum8(2))]
         ),
-        obj(json!({"power_on_behavior_l1": "previous", "state_l1": "OFF"}))
+        obj(json!({"state_l1": "ON", "power_on_behavior_l1": "previous"}))
     );
     assert_eq!(
-        def.from_zigbee(1, LEVEL, &[(0xFC02, Value::Uint8(1))]),
-        obj(json!({"switch_type_l1": "toggle"}))
+        def.from_zigbee(2, LEVEL, &[(0xFC02, Value::Uint8(1))]),
+        obj(json!({"switch_type_l2": "toggle"}))
     );
-    // An endpoint without a name keeps the plain property, as upstream does.
-    assert_eq!(
-        def.from_zigbee(242, ON_OFF, &[(0x0000, Value::Bool(true))]),
-        obj(json!({"state": "ON"}))
-    );
+    // Green Power endpoint 242 is not a channel.
+    assert!(def
+        .from_zigbee(242, ON_OFF, &[(0x0000, Value::Bool(true))])
+        .is_empty());
     assert!(def
         .from_zigbee(1, 0x0300, &[(0x0000, Value::Uint8(1))])
         .is_empty());
 }
 
 #[test]
-fn state_on_with_brightness_sends_only_the_level() {
+fn brightness_on_an_off_channel_turns_it_on_first() {
     let def = ts110e();
     let message = obj(json!({"state_l1": "ON", "brightness_l1": 128}));
-    // 128/254 of 1000 = 503.9 → 504 = 0x01F8, transition 100.
-    let level = Request::Command {
-        cluster: LEVEL,
-        command: 0xF0,
-        payload: vec![0xF8, 0x01, 0x64, 0x00],
-    };
-    let on = obj(json!({"state_l1": "ON", "brightness_l1": 50}));
-    let (endpoint, plan) = only_plan(def.plan_set(&message, &on, 1));
+    let off_state = obj(json!({"state_l1": "OFF", "brightness_l1": 50}));
+    let (endpoint, plan) = only_plan(def.plan_set(&message, &off_state, 1));
     assert_eq!(endpoint, 1);
-    assert_eq!(plan.requests, std::slice::from_ref(&level));
+    assert_eq!(plan.requests, [on(), level(504)]);
     assert_eq!(
         plan.state,
         obj(json!({"state_l1": "ON", "brightness_l1": 128}))
     );
 
-    // An off channel gets On first (not upstream, see converters.rs).
-    let off = obj(json!({"state_l1": "OFF", "brightness_l1": 50}));
-    let (_, plan) = only_plan(def.plan_set(&message, &off, 1));
-    let turn_on = Request::Command {
-        cluster: ON_OFF,
-        command: 0x01,
-        payload: vec![],
-    };
-    assert_eq!(plan.requests, [turn_on, level]);
+    // Unknown state counts as off: On is harmless on a channel that is on.
+    let (_, plan) = only_plan(def.plan_set(&obj(json!({"brightness_l1": 128})), &State::new(), 1));
+    assert_eq!(plan.requests, [on(), level(504)]);
 }
 
 #[test]
-fn unchanged_brightness_on_an_off_channel_turns_it_on() {
+fn brightness_on_an_on_channel_sends_the_level_alone() {
     let def = ts110e();
-    let state = obj(json!({"state_l2": "OFF", "brightness_l2": 128}));
-    let (endpoint, plan) = only_plan(def.plan_set(&obj(json!({"brightness_l2": 129})), &state, 1));
+    let state = obj(json!({"state_l2": "ON", "brightness_l2": 50}));
+    let (endpoint, plan) = only_plan(def.plan_set(&obj(json!({"brightness_l2": 254})), &state, 1));
     assert_eq!(endpoint, 2);
-    assert_eq!(
-        plan.requests,
-        [Request::Command {
-            cluster: ON_OFF,
-            command: 0x01,
-            payload: vec![],
-        }]
-    );
+    assert_eq!(plan.requests, [level(1000)]);
     assert_eq!(
         plan.state,
-        obj(json!({"state_l2": "ON", "brightness_l2": 129}))
+        obj(json!({"state_l2": "ON", "brightness_l2": 254}))
     );
 }
 
 #[test]
-fn brightness_without_known_state_fails_like_upstream() {
+fn off_and_zero_brightness_turn_off() {
     let def = ts110e();
-    let steps = def.plan_set(&obj(json!({"brightness_l1": 128})), &State::new(), 1);
-    assert_eq!(steps.len(), 1);
-    let err = steps[0].result.as_ref().unwrap_err();
-    assert!(err.contains("'brightness' is not a number"), "{err}");
+    for message in [
+        json!({"state_l1": "OFF", "brightness_l1": 200}),
+        json!({"brightness_l1": 0}),
+        json!({"state_l1": "off"}),
+    ] {
+        let (_, plan) = only_plan(def.plan_set(&obj(message), &State::new(), 1));
+        assert_eq!(plan.requests, [off()]);
+        assert_eq!(plan.state, obj(json!({"state_l1": "OFF"})));
+    }
 }
 
 #[test]
-fn state_commands_per_endpoint() {
+fn toggle_flips_known_state() {
     let def = ts110e();
-    let state = obj(json!({"state_l1": "ON", "state_l2": "ON"}));
-    let steps = def.plan_set(
-        &obj(json!({"state_l1": "TOGGLE", "state_l2": "off"})),
-        &state,
-        1,
-    );
-    let plans: Vec<_> = steps
-        .into_iter()
-        .map(|s| (s.endpoint, s.result.unwrap()))
-        .collect();
-    assert_eq!(plans.len(), 2);
-    assert_eq!(plans[0].0, 1);
+    let state = obj(json!({"state_l1": "ON"}));
+    let (_, plan) = only_plan(def.plan_set(&obj(json!({"state_l1": "toggle"})), &state, 1));
     assert_eq!(
-        plans[0].1.requests,
+        plan.requests,
         [Request::Command {
             cluster: ON_OFF,
             command: 0x02,
             payload: vec![],
         }]
     );
-    assert_eq!(plans[0].1.state, obj(json!({"state_l1": "OFF"})));
-    assert_eq!(plans[1].0, 2);
-    assert_eq!(
-        plans[1].1.requests,
-        [Request::Command {
-            cluster: ON_OFF,
-            command: 0x00,
-            payload: vec![],
-        }]
-    );
-    assert_eq!(plans[1].1.state, obj(json!({"state_l2": "OFF"})));
-}
-
-#[test]
-fn key_without_endpoint_goes_to_the_first_endpoint_unsuffixed() {
-    let def = ts110e();
-    let (endpoint, plan) = only_plan(def.plan_set(&obj(json!({"state": "ON"})), &State::new(), 1));
-    assert_eq!(endpoint, 1);
-    assert_eq!(plan.state, obj(json!({"state": "ON"})));
-}
-
-#[test]
-fn on_with_timed_off() {
-    let def = ts110e();
-    let message = obj(json!({"state_l1": "ON", "on_time": 2.5}));
-    let steps = def.plan_set(&message, &State::new(), 1);
-    // on_time has no converter of its own on this device.
-    assert_eq!(steps.len(), 2);
-    let plan = steps[0].result.as_ref().unwrap();
-    assert_eq!(
-        plan.requests,
-        [Request::Command {
-            cluster: ON_OFF,
-            command: 0x42,
-            payload: vec![0, 25, 0, 0, 0],
-        }]
-    );
+    assert_eq!(plan.state, obj(json!({"state_l1": "OFF"})));
+    let (_, plan) = only_plan(def.plan_set(&obj(json!({"state_l1": "toggle"})), &State::new(), 1));
     assert!(plan.state.is_empty());
-    assert!(steps[1]
-        .result
-        .as_ref()
-        .unwrap_err()
-        .contains("No converter"));
-}
-
-#[test]
-fn invalid_state_is_refused() {
-    let def = ts110e();
-    let steps = def.plan_set(&obj(json!({"state_l1": "maybe"})), &State::new(), 1);
-    let err = steps[0].result.as_ref().unwrap_err();
-    assert_eq!(err, "'maybe' not allowed, choose between: toggle,off,on");
-}
-
-#[test]
-fn options_write_tuya_attributes() {
-    let def = ts110e();
-    let (endpoint, plan) =
-        only_plan(def.plan_set(&obj(json!({"min_brightness_l2": 80})), &State::new(), 1));
-    assert_eq!(endpoint, 2);
-    // 79/254 of 1000 = 311.02 → 311.
-    assert_eq!(
-        plan.requests,
-        [Request::Write {
-            cluster: LEVEL,
-            attributes: vec![(0xFC03, Value::Uint16(311))],
-        }]
+    let steps = def.plan_set(
+        &obj(json!({"state_l1": "TOGGLE", "brightness_l1": 9})),
+        &state,
+        1,
     );
-    assert_eq!(plan.state, obj(json!({"min_brightness_l2": 80})));
-
-    let (_, plan) =
-        only_plan(def.plan_set(&obj(json!({"switch_type_l1": "state"})), &State::new(), 1));
-    assert_eq!(
-        plan.requests,
-        [Request::Write {
-            cluster: LEVEL,
-            attributes: vec![(0xFC02, Value::Uint8(2))],
-        }]
-    );
-    let steps = def.plan_set(&obj(json!({"switch_type_l1": "dial"})), &State::new(), 1);
     assert!(steps[0].result.is_err());
 }
 
 #[test]
-fn power_on_behavior_lookup_ignores_case() {
+fn keys_without_channel_use_the_first_endpoint_and_get_its_suffix() {
     let def = ts110e();
+    let (endpoint, plan) = only_plan(def.plan_set(&obj(json!({"state": "ON"})), &State::new(), 1));
+    assert_eq!(endpoint, 1);
+    assert_eq!(plan.requests, [on()]);
+    assert_eq!(plan.state, obj(json!({"state_l1": "ON"})));
+}
+
+#[test]
+fn channels_are_planned_separately_in_message_order() {
+    let def = ts110e();
+    let message = obj(json!({"state_l2": "OFF", "brightness_l1": 10, "state_l1": "ON"}));
+    let state = obj(json!({"state_l1": "ON"}));
+    let steps = def.plan_set(&message, &state, 1);
+    assert_eq!(steps.len(), 2);
+    assert_eq!(
+        (steps[0].endpoint, steps[0].keys.clone()),
+        (2, vec!["state_l2".to_string()])
+    );
+    assert_eq!(steps[0].result.as_ref().unwrap().requests, [off()]);
+    assert_eq!(steps[1].endpoint, 1);
+    assert_eq!(steps[1].keys, ["brightness_l1", "state_l1"]);
+    assert_eq!(steps[1].result.as_ref().unwrap().requests, [level(39)]);
+}
+
+#[test]
+fn invalid_values_are_refused() {
+    let def = ts110e();
+    for message in [
+        json!({"state_l1": "maybe"}),
+        json!({"state_l1": 1}),
+        json!({"brightness_l1": 255}),
+        json!({"brightness_l1": "128"}),
+        json!({"brightness_l1": 12.5}),
+        json!({"switch_type_l1": "dial"}),
+        json!({"power_on_behavior_l1": true}),
+    ] {
+        let steps = def.plan_set(&obj(message.clone()), &State::new(), 1);
+        assert!(steps[0].result.is_err(), "{message}");
+    }
+    let steps = def.plan_set(&obj(json!({"color_l1": "red"})), &State::new(), 1);
+    assert_eq!(
+        steps[0].result.as_ref().unwrap_err(),
+        "TS110E_2gang_2 has no field 'color'"
+    );
+}
+
+#[test]
+fn settings_write_tuya_attributes() {
+    let def = ts110e();
+    let (endpoint, plan) = only_plan(def.plan_set(
+        &obj(json!({"min_brightness_l2": 80, "max_brightness_l2": 254})),
+        &State::new(),
+        1,
+    ));
+    assert_eq!(endpoint, 2);
+    assert_eq!(
+        plan.requests,
+        [
+            Request::Write {
+                cluster: LEVEL,
+                attributes: vec![(0xFC03, Value::Uint16(315))],
+            },
+            Request::Write {
+                cluster: LEVEL,
+                attributes: vec![(0xFC04, Value::Uint16(1000))],
+            },
+        ]
+    );
+    assert_eq!(
+        plan.state,
+        obj(json!({"min_brightness_l2": 80, "max_brightness_l2": 254}))
+    );
+
     let (_, plan) = only_plan(def.plan_set(
-        &obj(json!({"power_on_behavior": "Previous"})),
+        &obj(json!({"power_on_behavior_l1": "Previous"})),
         &State::new(),
         1,
     ));
@@ -262,35 +260,24 @@ fn power_on_behavior_lookup_ignores_case() {
             attributes: vec![(0x8002, Value::Enum8(2))],
         }]
     );
-    assert_eq!(plan.state, obj(json!({"power_on_behavior": "Previous"})));
-    let steps = def.plan_set(
-        &obj(json!({"power_on_behavior": "sometimes"})),
-        &State::new(),
-        1,
-    );
+    assert_eq!(plan.state, obj(json!({"power_on_behavior_l1": "previous"})));
+
+    let (_, plan) =
+        only_plan(def.plan_set(&obj(json!({"switch_type_l1": "state"})), &State::new(), 1));
     assert_eq!(
-        steps[0].result.as_ref().unwrap_err(),
-        "Key 'sometimes' not found in: [off, on, previous]"
+        plan.requests,
+        [Request::Write {
+            cluster: LEVEL,
+            attributes: vec![(0xFC02, Value::Uint8(2))],
+        }]
     );
 }
 
 #[test]
-fn unknown_key_has_no_converter() {
-    let steps = ts110e().plan_set(&obj(json!({"color_l1": "red"})), &State::new(), 1);
-    assert_eq!(steps[0].endpoint, 1);
-    assert!(steps[0]
-        .result
-        .as_ref()
-        .unwrap_err()
-        .starts_with("No converter available for 'color'"));
-}
-
-#[test]
-fn get_reads_each_key() {
+fn get_reads_each_field() {
     let def = ts110e();
     let steps = def.plan_get(
-        &obj(json!({"state_l2": "", "brightness_l2": ""})),
-        &State::new(),
+        &obj(json!({"state_l2": "", "brightness_l2": "", "min_brightness_l1": ""})),
         1,
     );
     let requests: Vec<_> = steps
@@ -302,45 +289,24 @@ fn get_reads_each_key() {
         [
             (
                 2,
-                vec![Request::Read {
-                    cluster: ON_OFF,
-                    attributes: vec![0x0000],
-                }]
+                vec![
+                    Request::Read {
+                        cluster: ON_OFF,
+                        attributes: vec![0x0000],
+                    },
+                    Request::Read {
+                        cluster: LEVEL,
+                        attributes: vec![0xF000],
+                    },
+                ]
             ),
             (
-                2,
+                1,
                 vec![Request::Read {
                     cluster: LEVEL,
-                    attributes: vec![0xF000],
+                    attributes: vec![0xFC03],
                 }]
             ),
         ]
     );
-}
-
-#[test]
-fn off_message_moves_light_keys_last() {
-    let message = obj(json!({"state": "OFF", "power_on_behavior": "on"}));
-    let keys: Vec<_> = order_entries(&message)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-    assert_eq!(keys, ["power_on_behavior", "state"]);
-    let message = obj(json!({"power_on_behavior": "on", "brightness": 10}));
-    let keys: Vec<_> = order_entries(&message)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect();
-    assert_eq!(keys, ["brightness", "power_on_behavior"]);
-}
-
-#[test]
-fn numbers_parse_like_javascript() {
-    assert_eq!(to_number(Some(&json!("128abc")), "b"), Ok(128.0));
-    assert_eq!(to_number(Some(&json!(" 12.5")), "b"), Ok(12.5));
-    assert!(to_number(Some(&json!("abc")), "b").is_err());
-    assert!(to_number(Some(&json!(true)), "b").is_err());
-    assert_eq!(map_number_range(127.5, 0.0, 255.0, 0.0, 255.0), 128.0);
-    assert_eq!(js_number(128.0), json!(128));
-    assert_eq!(js_number(12.5), json!(12.5));
 }
