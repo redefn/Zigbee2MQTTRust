@@ -1,0 +1,155 @@
+//! `--listen`: logs decoded device frames, answers the Default Responses
+//! devices ask for, and drops their retransmissions.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::bail;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Instant;
+use znp::af::{Address, Af, DataRequest, IncomingMsg};
+use znp::{Client, FrameType};
+
+/// A frame with the same source, cluster and ZCL sequence number within this
+/// window is a retransmission. Tuya devices repeat every 200 ms for about a second.
+const DUPLICATE_WINDOW: Duration = Duration::from_secs(3);
+
+pub async fn listen(client: &Client) -> anyhow::Result<()> {
+    tracing::info!("listening for device frames, Ctrl-C to stop");
+    let af = Af::new(client.clone());
+    let mut seen = Duplicates::default();
+    let mut events = client.subscribe();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    loop {
+        let frame = tokio::select! {
+            result = &mut ctrl_c => {
+                result?;
+                tracing::info!("stopping");
+                return Ok(());
+            }
+            frame = events.recv() => match frame {
+                Ok(frame) => frame,
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "frames dropped, the log could not keep up");
+                    continue;
+                }
+                Err(RecvError::Closed) => bail!("connection to the coordinator closed"),
+            },
+        };
+        match IncomingMsg::parse(&frame) {
+            Some(Ok(msg)) => handle(&af, &mut seen, msg),
+            Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
+            None if frame.frame_type == FrameType::Areq => tracing::debug!(
+                subsystem = ?frame.subsystem,
+                command = format!("0x{:02x}", frame.command),
+                data = hex(&frame.data),
+                "coordinator event"
+            ),
+            None => {}
+        }
+    }
+}
+
+fn handle(af: &Af, seen: &mut Duplicates, msg: IncomingMsg) {
+    let src = match msg.src {
+        Address::Short(addr) => format!("0x{addr:04x}"),
+        Address::Ieee(ieee) => ieee.to_string(),
+    };
+    let zcl = match zcl::Frame::parse(&msg.data) {
+        Ok(zcl) => zcl,
+        Err(err) => {
+            tracing::warn!(src, cluster = format!("0x{:04x}", msg.cluster), data = hex(&msg.data), %err, "not a ZCL frame");
+            return;
+        }
+    };
+
+    // Answer every copy: a retransmission means our earlier answer was lost.
+    if let (Some(reply), Address::Short(dst_addr)) = (zcl.default_response(), msg.src) {
+        let req = DataRequest {
+            dst_addr,
+            dst_endpoint: msg.src_endpoint,
+            src_endpoint: msg.dst_endpoint,
+            cluster: msg.cluster,
+            data: reply.encode(),
+        };
+        let af = af.clone();
+        tokio::spawn(async move {
+            if let Err(err) = af.send(&req).await {
+                tracing::warn!(dst = format!("0x{dst_addr:04x}"), %err, "default response not delivered");
+            }
+        });
+    }
+
+    let Address::Short(addr) = msg.src else {
+        tracing::info!(
+            src,
+            cluster = format!("0x{:04x}", msg.cluster),
+            data = hex(&msg.data),
+            "frame from device"
+        );
+        return;
+    };
+    if seen.is_duplicate(addr, msg.cluster, zcl.header.seq, Instant::now()) {
+        tracing::debug!(src, seq = zcl.header.seq, "retransmission dropped");
+        return;
+    }
+    match zcl.global_command() {
+        Some(Ok(command)) => tracing::info!(
+            src,
+            endpoint = msg.src_endpoint,
+            cluster = format!("0x{:04x}", msg.cluster),
+            lqi = msg.link_quality,
+            ?command,
+            "frame from device"
+        ),
+        Some(Err(err)) => {
+            tracing::warn!(src, data = hex(&msg.data), %err, "undecodable global command")
+        }
+        None => tracing::info!(
+            src,
+            endpoint = msg.src_endpoint,
+            cluster = format!("0x{:04x}", msg.cluster),
+            lqi = msg.link_quality,
+            command = format!("0x{:02x}", zcl.header.command),
+            payload = hex(&zcl.payload),
+            "cluster command from device"
+        ),
+    }
+}
+
+/// Remembers recent (source, cluster, sequence) triples.
+#[derive(Default)]
+struct Duplicates {
+    recent: HashMap<(u16, u16, u8), Instant>,
+}
+
+impl Duplicates {
+    fn is_duplicate(&mut self, addr: u16, cluster: u16, seq: u8, now: Instant) -> bool {
+        self.recent
+            .retain(|_, at| now.duration_since(*at) < DUPLICATE_WINDOW);
+        self.recent.insert((addr, cluster, seq), now).is_some()
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_retransmissions_within_window() {
+        let mut seen = Duplicates::default();
+        let t0 = Instant::now();
+        assert!(!seen.is_duplicate(0x1a2b, 0x0006, 0x0b, t0));
+        assert!(seen.is_duplicate(0x1a2b, 0x0006, 0x0b, t0 + Duration::from_millis(800)));
+        // Another endpoint's report on another cluster with its own sequence.
+        assert!(!seen.is_duplicate(0x1a2b, 0x0008, 0x0b, t0));
+        assert!(!seen.is_duplicate(0x1a2b, 0x0006, 0x0c, t0));
+        // The sequence number wraps around eventually.
+        assert!(!seen.is_duplicate(0x1a2b, 0x0006, 0x0b, t0 + Duration::from_secs(10)));
+    }
+}
