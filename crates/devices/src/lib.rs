@@ -36,7 +36,8 @@ pub struct Definition {
     /// Channel names of a multi-endpoint device, e.g. `l1` → endpoint 1.
     /// Empty for single-endpoint devices, whose fields have no suffix.
     pub endpoints: &'static [(&'static str, u8)],
-    pub features: &'static [Feature],
+    /// Each feature with the endpoints that have it ([`ALL_ENDPOINTS`] for every one).
+    pub features: &'static [(Feature, &'static [u8])],
     /// Run once after a successful interview.
     pub configure: &'static [Configure],
     /// Stored as `meta.configured` once `configure` succeeded. Zigbee2MQTT
@@ -44,6 +45,9 @@ pub struct Definition {
     /// again when the value differs, which is harmless: the steps are idempotent.
     pub configure_key: i64,
 }
+
+/// A feature on every endpoint of the device.
+pub const ALL_ENDPOINTS: &[u8] = &[];
 
 /// One step of a definition's configure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,8 +137,7 @@ impl Definition {
         let Some(suffix) = self.suffix(endpoint) else {
             return State::new();
         };
-        self.features
-            .iter()
+        self.features_on(endpoint)
             .flat_map(|f| f.decode(cluster, attributes))
             .map(|(field, value)| (format!("{field}{suffix}"), value))
             .collect()
@@ -167,15 +170,17 @@ impl Definition {
         for (key, value) in message {
             let (field, endpoint) = self.split(key, default_endpoint);
             let feature = self
-                .features
-                .iter()
-                .copied()
+                .features_on(endpoint)
                 .find(|f| f.fields().contains(&field));
             let Some(feature) = feature else {
+                let place = match self.endpoint_name(endpoint) {
+                    Some(name) => format!(" on {name}"),
+                    None => String::new(),
+                };
                 steps.push(Step {
                     keys: vec![key.clone()],
                     endpoint,
-                    result: Err(format!("{} has no field '{field}'", self.model)),
+                    result: Err(format!("{} has no field '{field}'{place}", self.model)),
                 });
                 continue;
             };
@@ -220,6 +225,34 @@ impl Definition {
             });
         }
         steps
+    }
+
+    /// The features `endpoint` has.
+    pub fn features_on(&self, endpoint: u8) -> impl Iterator<Item = Feature> + '_ {
+        self.features
+            .iter()
+            .filter(move |(_, eps)| eps.is_empty() || eps.contains(&endpoint))
+            .map(|(f, _)| *f)
+    }
+
+    /// Every state field with its endpoint, e.g. (`state_l1`, 1).
+    pub fn fields(&self) -> Vec<(String, u8)> {
+        let channels: Vec<(String, u8)> = if self.endpoints.is_empty() {
+            vec![(String::new(), 1)]
+        } else {
+            self.endpoints
+                .iter()
+                .map(|(name, id)| (format!("_{name}"), *id))
+                .collect()
+        };
+        channels
+            .iter()
+            .flat_map(|(suffix, id)| {
+                self.features_on(*id)
+                    .flat_map(|f| f.fields())
+                    .map(move |field| (format!("{field}{suffix}"), *id))
+            })
+            .collect()
     }
 
     /// `brightness_l2` → (`brightness`, 2); `brightness` → (`brightness`, default).

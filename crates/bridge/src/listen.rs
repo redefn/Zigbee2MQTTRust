@@ -13,13 +13,14 @@ use znp::af::{Address, Af, DataRequest, IncomingMsg};
 use znp::zdo::Indication;
 
 use devices::{Definition, State};
-use serde_json::Value as Json;
 use zcl::global::GlobalCommand;
 use znp::mt::Eui64;
 
+use crate::config::Config;
 use crate::control;
 use crate::database::{Database, Device, NwkUpdate};
 use crate::interview::Interviewer;
+use crate::state::{show, StateStore, SAVE_INTERVAL};
 use znp::{Client, FrameType};
 
 /// A frame with the same source, cluster and ZCL sequence number within this
@@ -28,28 +29,93 @@ const DUPLICATE_WINDOW: Duration = Duration::from_secs(3);
 
 /// With a database, announced address changes of known devices are saved to
 /// it, and devices that join and are not in it yet are interviewed and added.
-/// `coordinator` is the adapter's IEEE address, the target of binds.
+/// `coordinator` is the adapter's IEEE address, the target of binds. Device
+/// state goes into `store`, saved periodically and when stopping (Ctrl-C or
+/// SIGTERM, as systemd stops a service).
 pub async fn listen(
     client: &Client,
     mut db: Option<Database>,
     coordinator: Eui64,
+    mut store: StateStore,
+    config: &Config,
 ) -> anyhow::Result<()> {
-    tracing::info!("listening for device frames, Ctrl-C to stop");
+    tracing::info!(state = ?store.path(), "listening for device frames, Ctrl-C to stop");
+    for device in db.iter().flat_map(|db| db.devices()) {
+        if let Some(state) = store.get(device.ieee_addr) {
+            tracing::info!(ieee = %device.ieee_addr, state = %show(state), "last known state");
+        }
+    }
+    let result = run(client, &mut db, coordinator, &mut store, config).await;
+    // Keep what was learnt even when the coordinator connection failed.
+    match store.save_if_changed() {
+        Ok(true) => tracing::info!("device state saved"),
+        Ok(false) => {}
+        Err(err) => tracing::error!("device state not saved: {err:#}"),
+    }
+    result
+}
+
+async fn run(
+    client: &Client,
+    db: &mut Option<Database>,
+    coordinator: Eui64,
+    store: &mut StateStore,
+    config: &Config,
+) -> anyhow::Result<()> {
     let af = Af::new(client.clone());
     let interviewer = Interviewer::new(client, coordinator);
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(Eui64, anyhow::Result<Device>)>();
     let mut interviewing = HashSet::new();
     let mut seen = Duplicates::default();
-    let mut states = HashMap::new();
     let mut events = client.subscribe();
+    // After a restart or a power cut the kept state may be stale: read it again.
+    let (refreshed_tx, mut refreshed_rx) = mpsc::unbounded_channel::<(Eui64, State)>();
+    if let Some(db) = db.as_ref() {
+        let zcl = crate::zcl_request::ZclClient::new(client.clone());
+        let devices: Vec<_> = db
+            .devices()
+            .filter_map(|d| Some((d.clone(), control::definition(d)?)))
+            .collect();
+        let tx = refreshed_tx.clone();
+        tokio::spawn(async move {
+            for (device, def) in devices {
+                let state = control::read_all(&zcl, &device, def).await;
+                let _ = tx.send((device.ieee_addr, state));
+            }
+        });
+    }
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut save = tokio::time::interval(SAVE_INTERVAL);
+    save.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let frame = tokio::select! {
             result = &mut ctrl_c => {
                 result?;
                 tracing::info!("stopping");
                 return Ok(());
+            }
+            _ = terminate.recv() => {
+                tracing::info!("terminated, stopping");
+                return Ok(());
+            }
+            Some((ieee, fields)) = refreshed_rx.recv() => {
+                let state = store.update(ieee, &fields);
+                // Each answer was already logged as it arrived.
+                tracing::debug!(
+                    %ieee,
+                    name = config.device_name(ieee).unwrap_or("-"),
+                    state = %show(state),
+                    "device state read"
+                );
+                continue;
+            }
+            _ = save.tick() => {
+                if let Err(err) = store.save_if_changed() {
+                    tracing::error!("device state not saved: {err:#}");
+                }
+                continue;
             }
             Some((ieee, result)) = done_rx.recv() => {
                 interviewing.remove(&ieee);
@@ -109,7 +175,7 @@ pub async fn listen(
             None => {}
         }
         match IncomingMsg::parse(&frame) {
-            Some(Ok(msg)) => handle(&af, &mut seen, &mut states, db.as_ref(), msg),
+            Some(Ok(msg)) => handle(&af, &mut seen, store, db.as_ref(), config, msg),
             Some(Err(err)) => tracing::warn!(%err, "unparseable AF frame"),
             None if frame.frame_type == FrameType::Areq => tracing::debug!(
                 subsystem = ?frame.subsystem,
@@ -190,8 +256,9 @@ pub fn log_indication(indication: Indication) {
 fn handle(
     af: &Af,
     seen: &mut Duplicates,
-    states: &mut HashMap<Eui64, State>,
+    store: &mut StateStore,
     db: Option<&Database>,
+    config: &Config,
     msg: IncomingMsg,
 ) {
     let (mut src, known) = match msg.src {
@@ -256,15 +323,15 @@ fn handle(
                     ?command,
                     "frame from device"
                 );
-                // The whole state is logged with the frame's link quality.
-                let state = states.entry(device.ieee_addr).or_default();
-                state.extend(fields.clone());
-                state.insert("linkquality".into(), msg.link_quality.into());
+                let mut update = fields.clone();
+                update.insert("linkquality".into(), msg.link_quality.into());
+                let state = store.update(device.ieee_addr, &update);
                 tracing::info!(
                     ieee = %device.ieee_addr,
+                    name = config.device_name(device.ieee_addr).unwrap_or("-"),
                     model = def.model,
-                    changed = %Json::Object(fields),
-                    state = %Json::Object(state.clone()),
+                    changed = %show(&fields),
+                    state = %show(state),
                     "device state"
                 );
                 return;

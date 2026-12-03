@@ -91,10 +91,10 @@ fn reports_become_channel_fields() {
         ),
         obj(json!({"state_l1": "ON", "power_on_behavior_l1": "previous"}))
     );
-    assert_eq!(
-        def.from_zigbee(2, LEVEL, &[(0xFC02, Value::Uint8(1))]),
-        obj(json!({"switch_type_l2": "toggle"}))
-    );
+    // Power-on behaviour exists on endpoint 1 only.
+    assert!(def
+        .from_zigbee(2, ON_OFF, &[(0x8002, Value::Enum8(2))])
+        .is_empty());
     // Green Power endpoint 242 is not a channel.
     assert!(def
         .from_zigbee(242, ON_OFF, &[(0x0000, Value::Bool(true))])
@@ -208,7 +208,6 @@ fn invalid_values_are_refused() {
         json!({"brightness_l1": 255}),
         json!({"brightness_l1": "128"}),
         json!({"brightness_l1": 12.5}),
-        json!({"switch_type_l1": "dial"}),
         json!({"power_on_behavior_l1": true}),
     ] {
         let steps = def.plan_set(&obj(message.clone()), &State::new(), 1);
@@ -217,7 +216,7 @@ fn invalid_values_are_refused() {
     let steps = def.plan_set(&obj(json!({"color_l1": "red"})), &State::new(), 1);
     assert_eq!(
         steps[0].result.as_ref().unwrap_err(),
-        "TS110E_2gang_2 has no field 'color'"
+        "TS110E_2gang_2 has no field 'color' on l1"
     );
 }
 
@@ -262,14 +261,33 @@ fn settings_write_tuya_attributes() {
     );
     assert_eq!(plan.state, obj(json!({"power_on_behavior_l1": "previous"})));
 
-    let (_, plan) =
-        only_plan(def.plan_set(&obj(json!({"switch_type_l1": "state"})), &State::new(), 1));
+    let steps = def.plan_set(
+        &obj(json!({"power_on_behavior_l2": "on"})),
+        &State::new(),
+        1,
+    );
     assert_eq!(
-        plan.requests,
-        [Request::Write {
-            cluster: LEVEL,
-            attributes: vec![(0xFC02, Value::Uint8(2))],
-        }]
+        steps[0].result.as_ref().unwrap_err(),
+        "TS110E_2gang_2 has no field 'power_on_behavior' on l2"
+    );
+}
+
+#[test]
+fn lists_fields_per_channel() {
+    let fields: Vec<_> = ts110e().fields().into_iter().map(|(f, _)| f).collect();
+    assert_eq!(
+        fields,
+        [
+            "state_l1",
+            "brightness_l1",
+            "min_brightness_l1",
+            "max_brightness_l1",
+            "power_on_behavior_l1",
+            "state_l2",
+            "brightness_l2",
+            "min_brightness_l2",
+            "max_brightness_l2",
+        ]
     );
 }
 

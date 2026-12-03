@@ -19,6 +19,7 @@ tracing-subscriber.workspace = true
 devices = { path = "../devices" }
 zcl = { path = "../zcl" }
 znp = { path = "../znp" }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 tempfile = "3"

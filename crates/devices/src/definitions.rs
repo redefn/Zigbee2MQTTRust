@@ -1,7 +1,7 @@
 //! Definitions. Fingerprints and configure steps follow
 //! zigbee-herdsman-converters `src/devices/*.ts`.
 
-use crate::{Configure, Definition, Feature, Fingerprint};
+use crate::{Configure, Definition, Feature, Fingerprint, ALL_ENDPOINTS};
 
 pub(crate) static ALL: &[&Definition] = &[&TS110E_2GANG_2];
 
@@ -22,11 +22,13 @@ pub(crate) static TS110E_2GANG_2: Definition = Definition {
         ],
     }],
     endpoints: &[("l1", 1), ("l2", 2)],
+    // Checked on a `_TZ3210_pagajpog`: power-on behaviour exists on endpoint 1
+    // only and applies to the whole device; the switch type attribute 0xFC02
+    // upstream lists is not supported on either endpoint.
     features: &[
-        Feature::TuyaDimmer,
-        Feature::TuyaBrightnessLimits,
-        Feature::TuyaSwitchType,
-        Feature::TuyaPowerOnBehavior,
+        (Feature::TuyaDimmer, ALL_ENDPOINTS),
+        (Feature::TuyaBrightnessLimits, ALL_ENDPOINTS),
+        (Feature::TuyaPowerOnBehavior, &[1]),
     ],
     configure: &[
         Configure::TuyaMagicPacket,
