@@ -4,7 +4,7 @@ A lightweight [Zigbee2MQTT](https://www.zigbee2mqtt.io/) replacement written in 
 (ARMv6, 512 MB RAM) and the SMLIGHT SLZB-06 coordinator (CC2652P, Z-Stack ZNP, TCP port 6638 or USB). Goal: stay
 compatible with the Zigbee2MQTT MQTT API so Home Assistant does not notice the swap.
 
-Status: phase 1 (talking to the coordinator). The first target device is a Tuya two-channel dimmer.
+Status: phase 1 done (talks to the coordinator). Phases 2 and 3 are planned in [docs/roadmap.md](docs/roadmap.md). The first target device is a Tuya two-channel dimmer.
 
 ## Layout
 
