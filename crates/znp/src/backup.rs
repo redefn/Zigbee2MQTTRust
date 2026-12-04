@@ -345,17 +345,17 @@ const NIB_FIELDS: &[Field] = &[
     U8,  // 48 nwkUpdateId
 ];
 
-struct Nib {
+pub(crate) struct Nib {
     security_level: u8,
-    logical_channel: u8,
-    pan_id: u16,
+    pub(crate) logical_channel: u8,
+    pub(crate) pan_id: u16,
     channel_list: u32,
     ext_pan_id: [u8; 8],
     update_id: u8,
 }
 
 impl Nib {
-    fn parse(data: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn parse(data: &[u8]) -> Result<Self, Error> {
         let f = Fields::new(NIB_FIELDS, data, "NIB")?;
         Ok(Self {
             security_level: f.u8(12),

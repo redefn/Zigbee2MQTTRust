@@ -206,6 +206,7 @@ dependencies = [
  "clap",
  "devices",
  "futures",
+ "getrandom",
  "rumqttc",
  "serde",
  "serde_json",
