@@ -71,6 +71,8 @@ impl NetworkOptions {
 pub struct Timing {
     pub reset: Duration,
     pub formation: Duration,
+    /// Starting a restored network (`ZDO_STARTUP_FROM_APP`).
+    pub startup: Duration,
     /// Pause between NIB reads while the adapter writes it.
     pub nib_poll: Duration,
     pub nib_reads: u32,
@@ -81,6 +83,7 @@ impl Default for Timing {
         Self {
             reset: nv::RESET_TIMEOUT,
             formation: Duration::from_secs(100),
+            startup: Duration::from_secs(60),
             nib_poll: Duration::from_secs(3),
             nib_reads: 10,
         }
@@ -102,14 +105,46 @@ pub async fn form(
     timing: Timing,
 ) -> Result<mt::NetworkInfo, Error> {
     options.validate()?;
+    require_zstack_3x0(client, "network formation").await?;
+    let info = commission(client, options, timing).await?;
+    if info.pan_id != options.pan_id {
+        return Err(Error::Unsupported(format!(
+            "PAN ID collision: asked for 0x{:04x}, the adapter took 0x{:04x}",
+            options.pan_id, info.pan_id
+        )));
+    }
+    write_configured_flag(client).await?;
+    Ok(info)
+}
+
+pub(crate) async fn require_zstack_3x0(client: &Client, what: &str) -> Result<(), Error> {
     let version = mt::version(client).await?;
     if version.product != PRODUCT_ZSTACK_3X0 {
         return Err(Error::Unsupported(format!(
-            "network formation supports Z-Stack 3.x.0 adapters only, this one reports product {}",
+            "{what} supports Z-Stack 3.x.0 adapters only, this one reports product {}",
             version.product
         )));
     }
+    Ok(())
+}
 
+/// Marks the adapter as configured, which Zigbee2MQTT and z2m-rs check at startup.
+pub(crate) async fn write_configured_flag(client: &Client) -> Result<(), Error> {
+    nv::write_item(
+        client,
+        item::HAS_CONFIGURED_ZSTACK3,
+        &[mt::nv::CONFIGURED_MARKER],
+    )
+    .await
+}
+
+/// Clears the adapter and lets BDB form a network from `options`, without
+/// checking the PAN ID it took or marking the adapter as configured.
+pub(crate) async fn commission(
+    client: &Client,
+    options: &NetworkOptions,
+    timing: Timing,
+) -> Result<mt::NetworkInfo, Error> {
     tracing::info!("clearing the adapter");
     nv::delete_item(client, item::NIB).await?;
     nv::write_item(client, item::STARTUP_OPTION, &[STARTUP_CLEAR]).await?;
@@ -142,25 +177,14 @@ pub async fn form(
     })?;
 
     wait_for_nib(client, timing).await?;
-    let info = mt::network_info(client).await?;
-    if info.pan_id != options.pan_id {
-        return Err(Error::Unsupported(format!(
-            "PAN ID collision: asked for 0x{:04x}, the adapter took 0x{:04x}",
-            options.pan_id, info.pan_id
-        )));
-    }
-
-    nv::write_item(
-        client,
-        item::HAS_CONFIGURED_ZSTACK3,
-        &[mt::nv::CONFIGURED_MARKER],
-    )
-    .await?;
-    Ok(info)
+    mt::network_info(client).await
 }
 
 /// The NV items Z-Stack reads when it commissions or starts a network.
-async fn write_commissioning_items(client: &Client, options: &NetworkOptions) -> Result<(), Error> {
+pub(crate) async fn write_commissioning_items(
+    client: &Client,
+    options: &NetworkOptions,
+) -> Result<(), Error> {
     let ext_pan_id = options.extended_pan_id.0;
     nv::update_item(client, item::STARTUP_OPTION, &[0]).await?;
     nv::update_item(client, item::LOGICAL_TYPE, &[LOGICAL_TYPE_COORDINATOR]).await?;

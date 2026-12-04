@@ -15,7 +15,7 @@ quirks. Home Assistant discovery is not planned: the old installation ran with `
 | 1 | Talk to the SLZB-06: probe, resume network, register endpoint 1 | done (#2), verified on hardware (Z-Stack 2.7.1) |
 | 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | done (#2–#5) |
 | 3 | MQTT API, daemon, web interface (htmx) | done (#6–#11), running on the Pi Zero W; a day unattended left |
-| 4 | Network formation, coordinator backup and restore | in progress: backup (4.1), formation (4.2) |
+| 4 | Network formation, coordinator backup and restore | in code: backup (4.1), formation (4.2), restore (4.3); hardware tests left |
 | 5 | More devices, groups, OTA, network map, scenes and automations | later |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
@@ -286,8 +286,28 @@ same file no longer carries over lost devices from a backup of another network.
 Tests: a fake adapter with an in-memory NV checks the exact order of NV writes, resets and APP_CNF requests,
 a PAN ID collision (no `hasConfigured` flag written) and invalid options (nothing sent).
 
-### 4.3 Restore (next)
+### 4.3 Restore
 
-- Restore a backup onto a new or reflashed adapter: NIB, keys, frame counter (plus a safety margin), address
-  manager, TCLK and link key tables, then start the network.
-- Refuses to run on an adapter that holds a different network.
+Done in code, not yet run on hardware. `z2m-rs --restore <path>` puts a `coordinator_backup.json` (from z2m-rs or
+Zigbee2MQTT) onto the adapter and starts the network, so a new or reflashed adapter takes over without re-pairing.
+Ported from zigbee-herdsman's `beginRestore` and `restoreBackup` for Z-Stack 3.x.0:
+
+1. Form a provisional network (random PAN ID, extended PAN ID and channel), so Z-Stack allocates its NV tables.
+   No PAN ID check, no `hasConfigured` flag yet.
+2. Read the provisional NIB (its length tells packed from aligned structures) and the table sizes.
+3. Write: coordinator IEEE (`EXTADDR`), the NIB with the backed-up PAN ID, extended PAN ID, channel and mask,
+   security level and update id; active and alternate key info; TCLK seed; the security material table (frame
+   counter + 2500 for this network and the generic entry); the address manager table (children and devices with a
+   link key); seed-derived link keys into the TCLK table (seed shift recovered from the key) and other keys into the
+   APS key data and security manager tables, outgoing counters + 2500. Unused entries are written empty, so
+   nothing of the provisional network survives.
+4. Commissioning items of the backed-up network, reset, `ZDO_STARTUP_FROM_APP`, wait for the coordinator state,
+   `hasConfigured`.
+
+Safety: the backup file is read before anything is written. An adapter that already has a network needs
+`--backup` to another file in the same command; if it already holds the network being restored, z2m-rs stops and
+suggests `--start`. `--restore` and `--form-network` exclude each other.
+
+Tests: table serialisation against hand-checked bytes (aligned and packed), seed shift recovery, NIB patching, a
+backup larger than the tables, Zigbee2MQTT's JSON, and a round trip on the fake adapter: restore, back up again,
+compare (equal except the counters, which are 2500 higher).
