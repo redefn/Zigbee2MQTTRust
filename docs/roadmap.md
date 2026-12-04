@@ -13,9 +13,9 @@ quirks. Home Assistant discovery is not planned: the old installation ran with `
 | --- | --- | --- |
 | 0 | Workspace, ZNP codec, ARMv6 CI, reference Z2M stack | done (#1) |
 | 1 | Talk to the SLZB-06: probe, resume network, register endpoint 1 | done (#2), verified on hardware (Z-Stack 2.7.1) |
-| 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | next |
-| 3 | MQTT API, daemon, web interface (htmx) | after 2 |
-| 4 | Network formation, coordinator backup and restore | later |
+| 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | done (#2–#5) |
+| 3 | MQTT API, daemon, web interface (htmx) | done (#6–#11), running on the Pi Zero W; a day unattended left |
+| 4 | Network formation, coordinator backup and restore | in progress: backup (4.1) |
 | 5 | More devices, groups, OTA, network map, scenes and automations | later |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
@@ -238,8 +238,39 @@ Rollback: `docker compose down`, start Z2M again; z2m-rs writes `database.db` in
 
 ## Phase 4: formation, backup and restore
 
-- Write `coordinator_backup.json` in Z2M's format (NIB, keys, frame counters, device table) before any NV write.
-- Form a network from configuration: NV writes (SYS 0x09), channel selection (`APP_CNF` 0x08), BDB
-  commissioning (`APP_CNF` 0x05), wait for the coordinator state.
-- Restore a backup onto a new or reflashed adapter.
-- Guarded behind an explicit flag; refuses to run when the adapter already holds a different network.
+Nothing here runs without a backup, and every NV write is behind an explicit flag.
+
+### 4.1 Backup
+
+Done. `z2m-rs --backup <path>` reads the adapter (only reads) and writes Zigbee2MQTT's `coordinator_backup.json`
+(`zigpy/open-coordinator-backup` v1), so the file restores with Zigbee2MQTT as well as z2m-rs. Ported from
+zigbee-herdsman's `adapter-backup.ts` for Z-Stack 3.x.0 (CC2652/CC1352), the only firmware family supported:
+
+- Network: coordinator IEEE (`SYS_GET_EXT_ADDR`), NIB (PAN ID, extended PAN ID, channel and mask, update id,
+  security level), active network key and sequence number, network key frame counter from the security material
+  table (1250 when the adapter has none, as herdsman assumes), whether the key is distributed, TCLK seed.
+- Devices: the address manager table entries of associated or secured devices, with their APS link key from the
+  security manager and key data tables, or derived from the TCLK seed (seed rotated by the entry's shift, XOR the
+  address).
+- NV structures are parsed in both layouts herdsman knows (16- and 32-bit fields packed or 2-byte aligned),
+  chosen by length. Items are read in pages with `SYS_OSAL_NV_READ_EXT`, extended tables entry by entry with
+  `SYS_NV_LENGTH`/`SYS_NV_READ`.
+- Devices with a link key that an older backup at the same path has, the database still knows and the adapter
+  has lost are kept, like herdsman's workaround for the Z-Stack bug that drops them.
+- The file is written atomically and readable by its owner only (0600): it holds the network key.
+
+Tests: NIB fixtures from herdsman in both layouts, a fake adapter answering the NV commands (paged items, aligned
+and packed table entries), the link key derivation, JSON field formats. Not yet compared with a backup Zigbee2MQTT
+wrote for the same adapter: that is the check on the real SLZB-06.
+
+### 4.2 Formation (next)
+
+- Form a network from configuration: NV writes (SYS 0x09 and extended writes), channel selection (`APP_CNF` 0x08),
+  BDB commissioning (`APP_CNF` 0x05), wait for the coordinator state, write the `hasConfigured` flag.
+- Refuses to run when the adapter already holds a network, unless that network is first backed up.
+
+### 4.3 Restore (next)
+
+- Restore a backup onto a new or reflashed adapter: NIB, keys, frame counter (plus a safety margin), address
+  manager, TCLK and link key tables, then start the network.
+- Refuses to run on an adapter that holds a different network.

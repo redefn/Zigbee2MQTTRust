@@ -5,6 +5,7 @@ use clap::Parser;
 use znp::{mt, Client, Subsystem};
 
 mod availability;
+mod backup;
 mod config;
 mod control;
 mod database;
@@ -68,6 +69,10 @@ struct Args {
     /// in development, never the file of a Zigbee2MQTT that still runs.
     #[arg(long, value_name = "PATH", env = "Z2M_DATABASE")]
     database: Option<std::path::PathBuf>,
+    /// Write a coordinator backup (Zigbee2MQTT's `coordinator_backup.json` format)
+    /// to this file. Only reads from the adapter. The file holds the network key.
+    #[arg(long, value_name = "PATH")]
+    backup: Option<std::path::PathBuf>,
     /// Where `--listen` keeps device state; `state.json` next to the database by default.
     #[arg(long, value_name = "PATH", env = "Z2M_STATE")]
     state: Option<std::path::PathBuf>,
@@ -140,6 +145,13 @@ async fn main() -> anyhow::Result<()> {
         }
         start_network(&client).await?;
         device = mt::device_info(&client).await?;
+    }
+
+    if let Some(path) = &args.backup {
+        if !configured {
+            bail!("the adapter has no commissioned network to back up");
+        }
+        backup::run(&client, path, db.as_ref()).await?;
     }
 
     let running = device.device_state == mt::DEV_ZB_COORD;

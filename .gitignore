@@ -3,3 +3,4 @@
 docker/z2m/data/
 docker/mosquitto/data/
 /dist
+coordinator_backup*.json
