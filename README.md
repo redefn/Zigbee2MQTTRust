@@ -37,6 +37,10 @@ Stop Zigbee2MQTT first: the SLZB-06 serves one TCP client at a time.
 # Read-only: prints firmware, IEEE address, PAN ID, extended PAN ID and channel. Changes nothing.
 z2m-rs --coordinator tcp://slzb-06.local:6638
 
+# Writes a coordinator backup in Zigbee2MQTT's coordinator_backup.json format. Only reads the adapter.
+# The file holds the network key and is created readable by its owner only.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --backup coordinator_backup.json
+
 # Resumes the network stored in the adapter and registers endpoint 1.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start
 
