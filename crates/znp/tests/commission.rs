@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use tokio_util::codec::Framed;
+use znp::backup::{Backup, BackupDevice, LinkKey};
 use znp::commission::{self, NetworkOptions, Timing};
 use znp::mt::Eui64;
-use znp::nv::{cmd, item};
+use znp::nv::{cmd, ex, item};
+use znp::restore;
 use znp::{Client, Frame, FrameType, Subsystem, ZnpCodec};
 
 fn hex(s: &str) -> Vec<u8> {
@@ -24,6 +26,8 @@ const NIB: &str = "fb050279147900640000000105018f000700020d1e0000001500000000000
 #[derive(Default)]
 struct Adapter {
     items: HashMap<u16, Vec<u8>>,
+    /// Z-Stack 3.x.0 extended tables, by item id.
+    tables: HashMap<u16, Vec<Vec<u8>>>,
     /// Requests and resets in order, e.g. `write 0x0003 03`, `reset`.
     log: Vec<String>,
     /// PAN ID the adapter ends up with instead of the configured one.
@@ -41,6 +45,7 @@ impl Adapter {
                 if self.items.get(&item::STARTUP_OPTION) == Some(&vec![3]) {
                     // Clearing keeps the item that asked for it, as Z-Stack does.
                     self.items.retain(|id, _| *id == item::STARTUP_OPTION);
+                    self.tables.clear();
                 }
                 vec![Frame::new(
                     FrameType::Areq,
@@ -48,6 +53,44 @@ impl Adapter {
                     cmd::RESET_IND,
                     vec![0, 2, 1, 2, 7, 1],
                 )]
+            }
+            (Subsystem::Sys, cmd::GET_EXT_ADDR) => vec![srsp(
+                self.items
+                    .get(&item::EXTADDR)
+                    .cloned()
+                    .unwrap_or_else(|| hex("0102030405060708")),
+            )],
+            (Subsystem::Sys, cmd::NV_LENGTH) => {
+                let entry = self.ex_entry(u16_at(1), u16_at(3));
+                vec![srsp(vec![entry.map_or(0, Vec::len) as u8, 0, 0, 0])]
+            }
+            (Subsystem::Sys, cmd::NV_READ) => {
+                let entry = self.ex_entry(u16_at(1), u16_at(3)).unwrap();
+                vec![srsp([&[0, entry.len() as u8][..], entry].concat())]
+            }
+            (Subsystem::Sys, cmd::NV_CREATE) => {
+                let table = self.tables.entry(u16_at(1)).or_default();
+                assert_eq!(
+                    table.len(),
+                    u16_at(3) as usize,
+                    "entries are created in order"
+                );
+                table.push(vec![0; req.data[5] as usize]);
+                vec![srsp(vec![0])]
+            }
+            (Subsystem::Sys, cmd::NV_WRITE) => {
+                let (id, sub, len) = (u16_at(1), u16_at(3) as usize, req.data[7] as usize);
+                let entry = &mut self.tables.get_mut(&id).unwrap()[sub];
+                assert_eq!(entry.len(), len, "entries are written whole");
+                entry.copy_from_slice(&req.data[8..8 + len]);
+                vec![srsp(vec![0])]
+            }
+            (Subsystem::Zdo, 0x40) => {
+                self.log.push("startup".into());
+                vec![
+                    srsp(vec![0]),
+                    Frame::new(FrameType::Areq, Subsystem::Zdo, 0xC0, vec![9]),
+                ]
             }
             (Subsystem::Sys, 0x02) => vec![srsp(vec![2, 1, 2, 7, 1, 0x86, 0x0b, 0x35, 0x01])],
             (Subsystem::Sys, cmd::OSAL_NV_LENGTH) => {
@@ -86,6 +129,21 @@ impl Adapter {
                 let at = nib.windows(2).position(|w| w == [0xFF, 0xFF]).unwrap();
                 nib[at..at + 2].copy_from_slice(&self.items[&item::PANID]);
                 self.items.insert(item::NIB, nib);
+                // Z-Stack allocates its tables (aligned entries) when it forms a network.
+                let mut key_info = vec![0];
+                key_info.extend_from_slice(&self.items[&item::PRECFGKEY]);
+                self.items.insert(item::NWK_ACTIVE_KEY_INFO, key_info);
+                let mut sec_mgr = vec![0, 0];
+                sec_mgr.extend(hex("feff00000000").repeat(TABLE_SIZE));
+                self.items.insert(item::APS_LINK_KEY_TABLE, sec_mgr);
+                for (id, len) in [
+                    (ex::ADDRMGR, 12),
+                    (ex::TCLK_TABLE, 20),
+                    (ex::APS_KEY_DATA_TABLE, 24),
+                    (ex::NWK_SEC_MATERIAL_TABLE, 12),
+                ] {
+                    self.tables.insert(id, vec![vec![0; len]; TABLE_SIZE]);
+                }
                 vec![
                     srsp(vec![0]),
                     Frame::new(FrameType::Areq, Subsystem::Zdo, 0xC0, vec![9]),
@@ -107,6 +165,15 @@ impl Adapter {
         }
     }
 }
+
+impl Adapter {
+    fn ex_entry(&self, id: u16, sub: u16) -> Option<&Vec<u8>> {
+        self.tables.get(&id).and_then(|t| t.get(sub as usize))
+    }
+}
+
+/// Entries per table on the fake adapter.
+const TABLE_SIZE: usize = 8;
 
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -145,6 +212,7 @@ fn timing() -> Timing {
     Timing {
         reset: Duration::from_millis(500),
         formation: Duration::from_millis(500),
+        startup: Duration::from_millis(500),
         nib_poll: Duration::from_millis(10),
         nib_reads: 3,
     }
@@ -218,4 +286,84 @@ async fn refuses_invalid_options_before_touching_the_adapter() {
     };
     assert!(commission::form(&client, &bad, timing()).await.is_err());
     assert!(adapter.lock().unwrap().log.is_empty());
+}
+
+fn sample_backup() -> Backup {
+    let seed = [0x0f; 16];
+    let router = [0xa4, 0xc1, 0x38, 0, 0, 0, 0, 0x02];
+    // The key Z-Stack derives for the router from the seed with shift 0.
+    let mut derived = [0u8; 16];
+    for (i, k) in derived.iter_mut().enumerate() {
+        *k = seed[i] ^ router[7 - i % 8];
+    }
+    Backup {
+        coordinator_ieee: hex("00124b0009d69f77").try_into().unwrap(),
+        pan_id: 0x71c0,
+        extended_pan_id: hex("00124b0009d69f77").try_into().unwrap(),
+        channel: 11,
+        channel_mask: vec![11],
+        nwk_update_id: 0,
+        security_level: 5,
+        network_key: [0x11; 16],
+        network_key_sequence: 0,
+        network_key_frame_counter: 16754,
+        network_key_distribute: false,
+        tclk_seed: Some(seed),
+        devices: vec![
+            BackupDevice {
+                nwk_address: Some(0x1a2b),
+                ieee: [0xa4, 0xc1, 0x38, 0, 0, 0, 0, 0x01],
+                is_child: true,
+                link_key: None,
+            },
+            BackupDevice {
+                nwk_address: Some(0x3c4d),
+                ieee: router,
+                is_child: false,
+                link_key: Some(LinkKey {
+                    key: derived,
+                    rx_counter: 5,
+                    tx_counter: 9,
+                }),
+            },
+            BackupDevice {
+                nwk_address: Some(0x5e6f),
+                ieee: [0xa4, 0xc1, 0x38, 0, 0, 0, 0, 0x03],
+                is_child: false,
+                link_key: Some(LinkKey {
+                    key: [0x33; 16],
+                    rx_counter: 1,
+                    tx_counter: 2,
+                }),
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn restored_adapter_backs_up_the_same_network() {
+    let (client, adapter) = start(old_network());
+    let backup = sample_backup();
+    let info = restore::restore(&client, &backup, &options(), timing())
+        .await
+        .unwrap();
+    assert_eq!(info.pan_id, 0x71c0);
+    {
+        let adapter = adapter.lock().unwrap();
+        assert_eq!(adapter.items[&item::HAS_CONFIGURED_ZSTACK3], vec![0x55]);
+        let log = &adapter.log;
+        let startup = log.iter().position(|l| l == "startup").unwrap();
+        assert_eq!(log[startup - 1], "reset", "starts right after a reset");
+    }
+
+    let again = znp::backup::read(&client).await.unwrap();
+    let margin = restore::COUNTER_MARGIN;
+    let mut expected = backup.clone();
+    expected.network_key_frame_counter += margin;
+    for device in &mut expected.devices {
+        if let Some(key) = &mut device.link_key {
+            key.tx_counter += margin;
+        }
+    }
+    assert_eq!(again, expected);
 }

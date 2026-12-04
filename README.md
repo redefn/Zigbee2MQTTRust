@@ -45,6 +45,10 @@ z2m-rs --coordinator tcp://slzb-06.local:6638 --backup coordinator_backup.json
 # Every paired device is lost. An adapter that has a network needs --backup too, which is written first.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --backup old_network.json --form-network --channel 15
 
+# Erases the adapter and restores a backup (from z2m-rs or Zigbee2MQTT) onto it, then starts the network.
+# Devices keep working without re-pairing. An adapter that has a network needs --backup to another file too.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --restore coordinator_backup.json
+
 # Resumes the network stored in the adapter and registers endpoint 1.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start
 

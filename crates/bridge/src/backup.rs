@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use serde_json::{json, Value};
-use znp::backup::{Backup, BackupDevice};
+use znp::backup::{Backup, BackupDevice, LinkKey};
 
 use crate::database::Database;
 
@@ -19,7 +19,11 @@ const FORMAT: &str = "zigpy/open-coordinator-backup";
 /// link key that an older backup at `path` has, the database still knows and
 /// the adapter has lost are kept, as zigbee-herdsman does to work around a
 /// Z-Stack bug that drops them from its tables.
-pub async fn run(client: &znp::Client, path: &Path, db: Option<&Database>) -> anyhow::Result<()> {
+pub async fn run(
+    client: &znp::Client,
+    path: &Path,
+    db: Option<&Database>,
+) -> anyhow::Result<Backup> {
     let backup = znp::backup::read(client)
         .await
         .context("reading the backup from the adapter")?;
@@ -45,7 +49,104 @@ pub async fn run(client: &znp::Client, path: &Path, db: Option<&Database>) -> an
         devices = doc["devices"].as_array().map_or(0, Vec::len),
         "coordinator backup written; it holds the network key, keep it private"
     );
-    Ok(())
+    Ok(backup)
+}
+
+/// Reads a `coordinator_backup.json` written by z2m-rs or Zigbee2MQTT.
+pub fn load(path: &Path) -> anyhow::Result<Backup> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    from_json(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+pub fn from_json(text: &str) -> anyhow::Result<Backup> {
+    let doc: Value = serde_json::from_str(text)?;
+    if doc["metadata"]["format"] != FORMAT || doc["metadata"]["version"] != 1 {
+        anyhow::bail!("not a {FORMAT} version 1 backup");
+    }
+    let key = &doc["network_key"];
+    let devices = doc["devices"]
+        .as_array()
+        .context("devices")?
+        .iter()
+        .map(device_from_json)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let tclk_seed = match doc["stack_specific"]["zstack"]["tclk_seed"].as_str() {
+        Some(seed) => Some(unhex(seed, "tclk_seed")?),
+        None => None,
+    };
+    let channel_mask = doc["channel_mask"]
+        .as_array()
+        .context("channel_mask")?
+        .iter()
+        .map(|c| number(c, "channel_mask"))
+        .collect::<anyhow::Result<Vec<u8>>>()?;
+    Ok(Backup {
+        coordinator_ieee: unhex(str_field(&doc, "coordinator_ieee")?, "coordinator_ieee")?,
+        pan_id: hex_u16(str_field(&doc, "pan_id")?, "pan_id")?,
+        extended_pan_id: unhex(str_field(&doc, "extended_pan_id")?, "extended_pan_id")?,
+        channel: number(&doc["channel"], "channel")?,
+        channel_mask,
+        nwk_update_id: number(&doc["nwk_update_id"], "nwk_update_id")?,
+        security_level: number(&doc["security_level"], "security_level")?,
+        network_key: unhex(str_field(key, "key")?, "network_key.key")?,
+        network_key_sequence: number(&key["sequence_number"], "network_key.sequence_number")?,
+        network_key_frame_counter: number(&key["frame_counter"], "network_key.frame_counter")?,
+        network_key_distribute: false,
+        tclk_seed,
+        devices,
+    })
+}
+
+fn device_from_json(d: &Value) -> anyhow::Result<BackupDevice> {
+    let link_key = match d.get("link_key").filter(|k| !k.is_null()) {
+        Some(k) => Some(LinkKey {
+            key: unhex(str_field(k, "key")?, "link_key.key")?,
+            rx_counter: number(&k["rx_counter"], "link_key.rx_counter")?,
+            tx_counter: number(&k["tx_counter"], "link_key.tx_counter")?,
+        }),
+        None => None,
+    };
+    Ok(BackupDevice {
+        nwk_address: match d["nwk_address"].as_str() {
+            Some(a) => Some(hex_u16(a, "nwk_address")?),
+            None => None,
+        },
+        ieee: unhex(str_field(d, "ieee_address")?, "ieee_address")?,
+        is_child: d["is_child"].as_bool().unwrap_or(false),
+        link_key,
+    })
+}
+
+fn str_field<'a>(v: &'a Value, name: &str) -> anyhow::Result<&'a str> {
+    v[name]
+        .as_str()
+        .with_context(|| format!("{name} missing or not a string"))
+}
+
+fn number<T: TryFrom<u64>>(v: &Value, name: &str) -> anyhow::Result<T> {
+    v.as_u64()
+        .and_then(|n| T::try_from(n).ok())
+        .with_context(|| format!("{name} missing or out of range"))
+}
+
+fn hex_u16(text: &str, name: &str) -> anyhow::Result<u16> {
+    u16::from_str_radix(text.trim_start_matches("0x"), 16)
+        .with_context(|| format!("{name}: not a 16-bit hex number"))
+}
+
+fn unhex<const N: usize>(text: &str, name: &str) -> anyhow::Result<[u8; N]> {
+    let text = text.trim_start_matches("0x");
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|i| {
+            text.get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()
+        .with_context(|| format!("{name}: not hex"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{name}: expected {N} bytes"))
 }
 
 pub fn to_json(backup: &Backup, date: &str) -> Value {
@@ -178,7 +279,6 @@ fn rfc3339(secs: u64, millis: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use znp::backup::LinkKey;
 
     fn sample() -> Backup {
         Backup {
@@ -223,6 +323,45 @@ mod tests {
         assert_eq!(device["nwk_address"], "a1b");
         assert_eq!(device["ieee_address"], "a4c1380000000001");
         assert_eq!(device["link_key"]["tx_counter"], 4);
+    }
+
+    #[test]
+    fn reads_back_what_it_writes() {
+        let doc = to_json(&sample(), "x");
+        let back = from_json(&doc.to_string()).unwrap();
+        assert_eq!(back, sample());
+    }
+
+    #[test]
+    fn reads_a_zigbee2mqtt_backup() {
+        // Shape of a coordinator_backup.json written by Zigbee2MQTT 2.x (values made up).
+        let text = r#"{
+            "metadata": {"format": "zigpy/open-coordinator-backup", "version": 1,
+                "source": "zigbee-herdsman@4.0.0", "internal": {"date": "2026-11-30T10:00:00.000Z", "znpVersion": 1}},
+            "stack_specific": {"zstack": {"tclk_seed": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"}},
+            "coordinator_ieee": "00124b0009d69f77",
+            "pan_id": "71c0",
+            "extended_pan_id": "00124b0009d69f77",
+            "nwk_update_id": 0,
+            "security_level": 5,
+            "channel": 11,
+            "channel_mask": [11],
+            "network_key": {"key": "01030507090b0d0f00020406080a0c0d", "sequence_number": 0, "frame_counter": 16754},
+            "devices": [
+                {"nwk_address": "6f1c", "ieee_address": "a4c1380000000001", "is_child": false,
+                 "link_key": {"key": "11111111111111111111111111111111", "rx_counter": 0, "tx_counter": 3}},
+                {"nwk_address": null, "ieee_address": "a4c1380000000002", "is_child": true}
+            ]
+        }"#;
+        let b = from_json(text).unwrap();
+        assert_eq!(b.pan_id, 0x71c0);
+        assert_eq!(b.network_key[..2], [0x01, 0x03]);
+        assert_eq!(b.tclk_seed, Some([0x0f; 16]));
+        assert_eq!(b.devices[0].nwk_address, Some(0x6f1c));
+        assert_eq!(b.devices[0].link_key.as_ref().unwrap().tx_counter, 3);
+        assert_eq!(b.devices[1].nwk_address, None);
+        assert!(b.devices[1].is_child && b.devices[1].link_key.is_none());
+        assert!(from_json(r#"{"metadata": {"format": "other"}}"#).is_err());
     }
 
     #[test]
