@@ -15,7 +15,7 @@ quirks. Home Assistant discovery is not planned: the old installation ran with `
 | 1 | Talk to the SLZB-06: probe, resume network, register endpoint 1 | done (#2), verified on hardware (Z-Stack 2.7.1) |
 | 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | done (#2–#5) |
 | 3 | MQTT API, daemon, web interface (htmx) | done (#6–#11), running on the Pi Zero W; a day unattended left |
-| 4 | Network formation, coordinator backup and restore | in progress: backup (4.1) |
+| 4 | Network formation, coordinator backup and restore | in progress: backup (4.1), formation (4.2) |
 | 5 | More devices, groups, OTA, network map, scenes and automations | later |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
@@ -263,11 +263,28 @@ Tests: NIB fixtures from herdsman in both layouts, a fake adapter answering the 
 and packed table entries), the link key derivation, JSON field formats. Not yet compared with a backup Zigbee2MQTT
 wrote for the same adapter: that is the check on the real SLZB-06.
 
-### 4.2 Formation (next)
+### 4.2 Formation
 
-- Form a network from configuration: NV writes (SYS 0x09 and extended writes), channel selection (`APP_CNF` 0x08),
-  BDB commissioning (`APP_CNF` 0x05), wait for the coordinator state, write the `hasConfigured` flag.
-- Refuses to run when the adapter already holds a network, unless that network is first backed up.
+Done in code, not yet run on hardware. `z2m-rs --form-network [--channel N] [--pan-id 0x....]` ports
+zigbee-herdsman's `beginCommissioning` for Z-Stack 3.x.0:
+
+1. Delete the NIB, set `STARTUP_OPTION` to clear state and configuration, soft reset (`SYS_RESET_REQ`, wait for
+   `SYS_RESET_IND`), set `STARTUP_OPTION` back to 0.
+2. Write the commissioning items, each only when it differs: logical type coordinator, ZDO direct callback,
+   channel mask, PAN ID, extended PAN ID (also as APS extended PAN ID), key distribution off, network key.
+   Legacy items are created with `SYS_OSAL_NV_ITEM_INIT` when missing and written with `SYS_OSAL_NV_WRITE_EXT`.
+3. `APP_CNF_BDB_SET_CHANNEL` (primary mask, empty secondary), `APP_CNF_BDB_START_COMMISSIONING` mode formation,
+   wait up to 100 s for `ZDO_STATE_CHANGE_IND` coordinator.
+4. Wait for the NIB to hold a PAN ID and channel, check `ZDO_EXT_NWK_INFO` reports the PAN ID asked for (a
+   different one means a collision), then write the `hasConfigured` flag (0x55 at 0x60).
+
+Defaults follow Zigbee2MQTT: channel 11, extended PAN ID = coordinator IEEE address, random PAN ID and network
+key. Safety: an adapter that already has a network needs `--backup` in the same command, which is written before
+anything is erased; `--start` does not resume a network that is about to be erased. A later `--backup` to the
+same file no longer carries over lost devices from a backup of another network.
+
+Tests: a fake adapter with an in-memory NV checks the exact order of NV writes, resets and APP_CNF requests,
+a PAN ID collision (no `hasConfigured` flag written) and invalid options (nothing sent).
 
 ### 4.3 Restore (next)
 

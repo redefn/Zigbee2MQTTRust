@@ -95,12 +95,13 @@ fn device_json(device: &BackupDevice) -> Value {
 }
 
 /// Appends devices of `old` that have a link key, are in `known` and are
-/// missing from `doc`. Returns how many were kept.
+/// missing from `doc`. Returns how many were kept. An old backup of another
+/// network (say, before `--form-network`) contributes nothing.
 fn keep_lost_devices(doc: &mut Value, old: &str, known: &HashSet<String>) -> usize {
     let Ok(old) = serde_json::from_str::<Value>(old) else {
         return 0;
     };
-    if old["metadata"]["format"] != FORMAT {
+    if old["metadata"]["format"] != FORMAT || old["extended_pan_id"] != doc["extended_pan_id"] {
         return 0;
     }
     let devices = doc["devices"].as_array_mut().expect("devices is an array");
@@ -234,6 +235,19 @@ mod tests {
         let known = HashSet::from(["a4c1380000000001".to_owned()]);
         assert_eq!(keep_lost_devices(&mut doc, &old, &known), 1);
         // Already present now: not added twice.
+        assert_eq!(keep_lost_devices(&mut doc, &old, &known), 0);
+    }
+
+    #[test]
+    fn keeps_nothing_from_another_network() {
+        let mut doc = to_json(&sample(), "x");
+        doc["devices"] = json!([]);
+        let other = Backup {
+            extended_pan_id: [0xee; 8],
+            ..sample()
+        };
+        let old = serde_json::to_string(&to_json(&other, "x")).unwrap();
+        let known = HashSet::from(["a4c1380000000001".to_owned()]);
         assert_eq!(keep_lost_devices(&mut doc, &old, &known), 0);
     }
 
