@@ -10,11 +10,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Context;
 use askama::Template;
-use axum::extract::{Form, Path, State as Ax};
+use axum::extract::{Form, Path, Query, State as Ax};
 use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -27,6 +27,7 @@ use tokio::sync::{broadcast, mpsc};
 use znp::mt::Eui64;
 
 use crate::mqtt::Request;
+use crate::scenes::SceneStore;
 
 /// How long the "add device" button opens joining.
 const PERMIT_JOIN_SECONDS: u64 = 120;
@@ -54,6 +55,8 @@ enum Change {
     Error(String),
     /// A network map scan started or finished.
     Network,
+    /// A scene was added, changed or removed.
+    Scenes,
     /// The device list changed: pages load again.
     Reload,
 }
@@ -61,13 +64,15 @@ enum Change {
 pub struct Shared {
     devices: RwLock<Vec<DeviceView>>,
     network: RwLock<network::Network>,
+    scenes: Arc<Mutex<SceneStore>>,
     changes: broadcast::Sender<Change>,
     requests: mpsc::Sender<Request>,
 }
 
 impl Shared {
-    pub fn new(requests: mpsc::Sender<Request>) -> Arc<Self> {
+    pub fn new(requests: mpsc::Sender<Request>, scenes: Arc<Mutex<SceneStore>>) -> Arc<Self> {
         Arc::new(Self {
+            scenes,
             devices: RwLock::new(vec![]),
             network: Default::default(),
             changes: broadcast::channel(64).0,
@@ -136,6 +141,11 @@ pub async fn serve(listen: SocketAddr, shared: Arc<Shared>) -> anyhow::Result<()
         .route("/room-off", post(room_off))
         .route("/permit-join", post(permit_join))
         .route("/network", get(network_page))
+        .route("/scenes", get(scenes_page))
+        .route("/scenes/new", post(scene_new))
+        .route("/scenes/{id}", get(scene_page).post(scene_save))
+        .route("/scenes/{id}/run", post(scene_run))
+        .route("/scenes/{id}/delete", post(scene_delete))
         .route("/network/scan", post(network_scan))
         .route("/events", get(events))
         .route("/static/{file}", get(asset))
@@ -381,6 +391,8 @@ struct Section {
 #[derive(Template)]
 #[template(path = "home.html")]
 struct Home {
+    active: &'static str,
+    chips: scenes::SceneChips,
     title: &'static str,
     summary: Summary,
     sections: Vec<Section>,
@@ -427,7 +439,10 @@ async fn home(Ax(shared): Ax<Arc<Shared>>) -> Response {
         .collect();
     // Devices without a room go last.
     sections.sort_by_key(|s| s.name == NO_ROOM);
+    let chips = scenes::chips(shared.scenes.lock().unwrap().all());
     render(&Home {
+        active: "home",
+        chips,
         title: "Mój dom",
         summary: summary(&devices),
         sections,
@@ -558,7 +573,10 @@ async fn permit_join(Ax(shared): Ax<Arc<Shared>>) -> Response {
 
 async fn network_page(Ax(shared): Ax<Arc<Shared>>) -> Response {
     let body = network::body(&shared.network.read().unwrap());
-    render(&network::NetworkPage { body })
+    render(&network::NetworkPage {
+        active: "network",
+        body,
+    })
 }
 
 /// The result reaches open pages over Server-Sent Events.
@@ -568,6 +586,140 @@ async fn network_scan(Ax(shared): Ax<Arc<Shared>>) -> StatusCode {
         payload: b"{}".to_vec(),
     };
     send(&shared, request).await
+}
+
+fn scenes_view(shared: &Shared, current: Option<u32>) -> Option<scenes::ScenesPage> {
+    let store = shared.scenes.lock().unwrap();
+    let editor = match current {
+        Some(id) => {
+            let devices = shared.devices.read().unwrap();
+            Some(scenes::editor(store.get(id)?, &devices))
+        }
+        None => None,
+    };
+    Some(scenes::ScenesPage {
+        active: "scenes",
+        list: scenes::list(store.all(), current),
+        editor,
+    })
+}
+
+async fn scenes_page(Ax(shared): Ax<Arc<Shared>>) -> Response {
+    match scenes_view(&shared, None) {
+        Some(page) => render(&page),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn scene_page(Ax(shared): Ax<Arc<Shared>>, Path(id): Path<u32>) -> Response {
+    match scenes_view(&shared, Some(id)) {
+        Some(page) => render(&page),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Tells pages and MQTT that the scenes changed.
+async fn scenes_changed(shared: &Shared) {
+    let _ = shared.changes.send(Change::Scenes);
+    let _ = shared.requests.send(Request::ScenesChanged).await;
+}
+
+/// htmx follows this header with a full page load.
+fn redirect(to: String) -> Response {
+    (StatusCode::NO_CONTENT, [("hx-redirect", to)]).into_response()
+}
+
+async fn scene_new(Ax(shared): Ax<Arc<Shared>>) -> Response {
+    let added = shared.scenes.lock().unwrap().add("Nowa scena");
+    match added {
+        Ok(id) => {
+            scenes_changed(&shared).await;
+            redirect(format!("/scenes/{id}"))
+        }
+        Err(err) => {
+            tracing::error!("scene not added: {err:#}");
+            shared.error(format!("Nie dodano sceny: {err:#}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn scene_save(
+    Ax(shared): Ax<Arc<Shared>>,
+    Path(id): Path<u32>,
+    Form(form): Form<HashMap<String, String>>,
+) -> StatusCode {
+    let result = {
+        let mut store = shared.scenes.lock().unwrap();
+        let Some(old) = store.get(id).cloned() else {
+            return StatusCode::NOT_FOUND;
+        };
+        let scene = scenes::from_form(&old, &form, &shared.devices.read().unwrap());
+        store.update(scene)
+    };
+    match result {
+        Ok(()) => {
+            scenes_changed(&shared).await;
+            StatusCode::NO_CONTENT
+        }
+        Err(err) => {
+            shared.error(format!("Scena nie zapisana: {err:#}"));
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+    }
+}
+
+async fn scene_run(Ax(shared): Ax<Arc<Shared>>, Path(id): Path<u32>) -> Response {
+    let Some(count) = shared
+        .scenes
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|s| s.devices.len())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let request = Request::Bridge {
+        name: "scene_run".into(),
+        payload: json!({"scene": id}).to_string().into_bytes(),
+    };
+    match send(&shared, request).await {
+        StatusCode::NO_CONTENT if count == 0 => {
+            Html("Scena jest pusta, nic nie wysłano.").into_response()
+        }
+        StatusCode::NO_CONTENT => {
+            Html(format!("Wysłano do: {}.", scenes::devices_text(count))).into_response()
+        }
+        status => status.into_response(),
+    }
+}
+
+async fn scene_delete(Ax(shared): Ax<Arc<Shared>>, Path(id): Path<u32>) -> Response {
+    let removed = shared.scenes.lock().unwrap().remove(id);
+    match removed {
+        Ok(true) => {
+            scenes_changed(&shared).await;
+            redirect("/scenes".into())
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            shared.error(format!("Scena nie usunięta: {err:#}"));
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// After a scene change: the list (with this page's scene marked), the
+/// buttons on the home page and the open scene's message preview.
+fn scene_fragments(shared: &Shared, current: Option<u32>) -> Option<String> {
+    let store = shared.scenes.lock().unwrap();
+    let mut html = scenes::list(store.all(), current).render().ok()?;
+    html.push_str(&scenes::chips(store.all()).render().ok()?);
+    if let Some(scene) = current.and_then(|id| store.get(id)) {
+        let devices = shared.devices.read().unwrap();
+        html.push_str(&scenes::summary(scene, &devices).render().ok()?);
+    }
+    Some(html)
 }
 
 /// The fragments that change with a device's state: its tiles, its open
@@ -585,11 +737,23 @@ fn device_fragments(shared: &Shared, ieee: Eui64) -> Option<String> {
     Some(html)
 }
 
-async fn events(Ax(shared): Ax<Arc<Shared>>) -> impl IntoResponse {
+/// `?page=/scenes/3` names the page listening, for fragments that depend on it.
+async fn events(
+    Ax(shared): Ax<Arc<Shared>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
     let rx = shared.changes.subscribe();
-    let stream = futures::stream::unfold((rx, shared), |(mut rx, shared)| async move {
+    let scene: Option<u32> = query
+        .get("page")
+        .and_then(|p| p.strip_prefix("/scenes/"))
+        .and_then(|id| id.parse().ok());
+    let stream = futures::stream::unfold((rx, shared), move |(mut rx, shared)| async move {
         loop {
             let event = match rx.recv().await {
+                Ok(Change::Scenes) => match scene_fragments(&shared, scene) {
+                    Some(html) => Event::default().event("update").data(html),
+                    None => continue,
+                },
                 Ok(Change::Device(ieee)) => match device_fragments(&shared, ieee) {
                     Some(html) => Event::default().event("update").data(html),
                     None => continue,
@@ -639,5 +803,6 @@ async fn asset(Path(file): Path<String>) -> Response {
 }
 
 mod network;
+mod scenes;
 #[cfg(test)]
 mod tests;

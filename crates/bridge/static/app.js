@@ -38,7 +38,7 @@
   }
 
   let lost = false;
-  const events = new EventSource("/events");
+  const events = new EventSource("/events?page=" + encodeURIComponent(location.pathname));
   events.addEventListener("update", (e) => swap(e.data));
   events.addEventListener("reload", () => location.reload());
   events.onerror = () => {

@@ -16,6 +16,7 @@ mod listen;
 mod mqtt;
 mod network_map;
 mod permit_join;
+mod scenes;
 mod state;
 mod web;
 mod zcl_request;
@@ -296,8 +297,10 @@ async fn main() -> anyhow::Result<()> {
             .clone()
             .or_else(|| config.state_path())
             .or_else(|| database.as_ref().map(|db| db.with_file_name("state.json")));
+        let scenes =
+            scenes::SceneStore::load(state_path.as_ref().map(|p| p.with_file_name("scenes.json")))?;
         let store = state::StateStore::load(state_path)?;
-        let listened = listen::listen(&client, db, device.ieee, store, &config).await;
+        let listened = listen::listen(&client, db, device.ieee, store, scenes, &config).await;
         if let Some(closer) = closer {
             if closer.is_finished() {
                 closer.await??;

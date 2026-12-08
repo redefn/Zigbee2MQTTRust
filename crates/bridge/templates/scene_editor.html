@@ -1,0 +1,43 @@
+<section class="scene-editor" aria-labelledby="scene-title">
+  <a class="back-link" href="/scenes">← Sceny</a>
+  <div class="scene-actions">
+    <h2 id="scene-title" class="visually-hidden">Scena {{ name }}</h2>
+    <button type="button" class="btn-primary" hx-post="/scenes/{{ id }}/run" hx-target="#scene-status" hx-swap="innerHTML">Uruchom teraz</button>
+    <button type="button" class="btn-small" hx-post="/scenes/{{ id }}/delete" hx-swap="none" hx-confirm="Usunąć scenę „{{ name }}”?">Usuń</button>
+    <span id="scene-status" class="muted small" role="status"></span>
+  </div>
+  <form class="scene-form" hx-post="/scenes/{{ id }}" hx-trigger="change" hx-swap="none">
+    <label class="field">
+      <span class="muted">Nazwa sceny</span>
+      <input type="text" name="name" value="{{ name }}" required maxlength="60" class="text-input">
+    </label>
+    <h3>Co włączyć</h3>
+    {% for group in groups %}
+    <fieldset class="scene-room">
+      <legend>{{ group.room }}</legend>
+      {% for row in group.rows %}
+      <div class="scene-row">
+        <label class="scene-inc">
+          <input type="checkbox" name="inc:{{ row.key }}" value="1"{% if row.included %} checked{% endif %}>
+          <span class="tile-text"><span class="tile-name">{{ row.label }}</span><span class="muted small">{{ row.kind }} · bez zmian, gdy odznaczone</span></span>
+        </label>
+        <div class="scene-controls">
+          <label class="scene-on">
+            <input type="checkbox" name="on:{{ row.key }}" value="1"{% if row.on %} checked{% endif %}>
+            <span class="on-text">Włącz</span><span class="off-text">Wyłącz</span>
+          </label>
+          {% if row.has_level %}
+          <div class="scene-level">
+            <input type="range" name="bri:{{ row.key }}" min="1" max="254" value="{{ row.brightness }}" aria-label="Jasność: {{ row.label }}" data-pct="pct-{{ row.key }}">
+            <output id="pct-{{ row.key }}">{{ row.pct }}%</output>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </fieldset>
+    {% endfor %}
+    {% if groups.is_empty() %}<p class="muted">Brak obsługiwanych urządzeń do dodania.</p>{% endif %}
+  </form>
+  {{ summary|safe }}
+</section>

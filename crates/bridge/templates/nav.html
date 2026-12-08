@@ -1,0 +1,14 @@
+<nav class="tabs" aria-label="Widoki">
+  <a href="/"{% if active == "home" %} aria-current="page"{% endif %}>
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-7 9 7"></path><path d="M5 10v10h14V10"></path></svg>
+    <span>Dom</span>
+  </a>
+  <a href="/scenes"{% if active == "scenes" %} aria-current="page"{% endif %}>
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.5 5.5L20 9l-4 4 1 6-5-3-5 3 1-6-4-4 5.5-.5z"></path></svg>
+    <span>Sceny</span>
+  </a>
+  <a href="/network"{% if active == "network" %} aria-current="page"{% endif %}>
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2.5"></circle><circle cx="4.5" cy="6" r="2"></circle><circle cx="19.5" cy="6" r="2"></circle><circle cx="12" cy="20.5" r="2"></circle><path d="M6.2 7.2l3.8 3.2M17.8 7.2L14 10.4M12 14.5v4"></path></svg>
+    <span>Sieć</span>
+  </a>
+</nav>

@@ -1,0 +1,8 @@
+<div class="scene-summary" id="scene-summary-{{ id }}">
+  <h3>Wiadomości MQTT</h3>
+  <p class="muted small">{{ count_text }}. Uruchomienie wysyła po jednej wiadomości na urządzenie; urządzenia spoza sceny zostają bez zmian.</p>
+  {% for m in messages %}
+  <div class="message"><span class="mono">{{ m.topic }}</span><span class="mono muted">{{ m.payload }}</span></div>
+  {% endfor %}
+  {% if messages.is_empty() %}<p class="problem small">Zaznacz przynajmniej jedno urządzenie, aby scena coś robiła.</p>{% endif %}
+</div>
