@@ -10,6 +10,7 @@ mod config;
 mod control;
 mod database;
 mod describe;
+mod form;
 mod interview;
 mod listen;
 mod mqtt;
@@ -73,6 +74,18 @@ struct Args {
     /// to this file. Only reads from the adapter. The file holds the network key.
     #[arg(long, value_name = "PATH")]
     backup: Option<std::path::PathBuf>,
+    /// Erase the adapter and form a new network. Everything the adapter knew,
+    /// paired devices included, is lost. An adapter that already has a network
+    /// needs --backup as well, which saves it first.
+    #[arg(long)]
+    form_network: bool,
+    /// Channel for --form-network (11-26); 11 by default, like Zigbee2MQTT.
+    #[arg(long, value_name = "CHANNEL", requires = "form_network",
+          value_parser = clap::value_parser!(u8).range(11..=26))]
+    channel: Option<u8>,
+    /// PAN ID for --form-network, e.g. 0x1a62; random by default.
+    #[arg(long, value_name = "ID", requires = "form_network", value_parser = form::parse_pan_id)]
+    pan_id: Option<u16>,
     /// Where `--listen` keeps device state; `state.json` next to the database by default.
     #[arg(long, value_name = "PATH", env = "Z2M_STATE")]
     state: Option<std::path::PathBuf>,
@@ -136,12 +149,16 @@ async fn main() -> anyhow::Result<()> {
     let mut device = mt::device_info(&client).await?;
     tracing::info!(ieee = %device.ieee, state = device.device_state, configured, "adapter state");
 
-    if args.start && device.device_state != mt::DEV_ZB_COORD {
+    if args.form_network && configured && args.backup.is_none() {
+        bail!(
+            "the adapter already has a network; --form-network erases it, \
+             add --backup PATH to save it first"
+        );
+    }
+    // A network about to be erased need not be started.
+    if args.start && !args.form_network && device.device_state != mt::DEV_ZB_COORD {
         if !configured {
-            bail!(
-                "the adapter has no commissioned network; form one with Zigbee2MQTT first \
-                 (z2m-rs cannot commission a network yet)"
-            );
+            bail!("the adapter has no commissioned network; add --form-network to form one");
         }
         start_network(&client).await?;
         device = mt::device_info(&client).await?;
@@ -152,6 +169,24 @@ async fn main() -> anyhow::Result<()> {
             bail!("the adapter has no commissioned network to back up");
         }
         backup::run(&client, path, db.as_ref()).await?;
+    }
+
+    if args.form_network {
+        let options = form::options(device.ieee, args.channel, args.pan_id)?;
+        form::run(&client, &options).await?;
+        if let Some(db) = &db {
+            let old = db
+                .devices()
+                .filter(|d| d.device_type != database::DeviceType::Coordinator)
+                .count();
+            if old > 0 {
+                tracing::warn!(
+                    devices = old,
+                    "the database lists devices of the old network; they cannot talk to the new one"
+                );
+            }
+        }
+        device = mt::device_info(&client).await?;
     }
 
     let running = device.device_state == mt::DEV_ZB_COORD;

@@ -41,6 +41,10 @@ z2m-rs --coordinator tcp://slzb-06.local:6638
 # The file holds the network key and is created readable by its owner only.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --backup coordinator_backup.json
 
+# Erases the adapter and forms a new network: channel 11, random PAN ID and network key unless given.
+# Every paired device is lost. An adapter that has a network needs --backup too, which is written first.
+z2m-rs --coordinator tcp://slzb-06.local:6638 --backup old_network.json --form-network --channel 15
+
 # Resumes the network stored in the adapter and registers endpoint 1.
 z2m-rs --coordinator tcp://slzb-06.local:6638 --start
 

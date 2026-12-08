@@ -1,27 +1,52 @@
-//! Reading Z-Stack NV memory: legacy OSAL items and Z-Stack 3.x.0 extended tables.
+//! Z-Stack NV memory: legacy OSAL items and Z-Stack 3.x.0 extended tables.
 //!
-//! Follows zigbee-herdsman's `adapter-nv-memory.ts`. Writes are not here on
-//! purpose: nothing in z2m-rs changes NV yet.
+//! Follows zigbee-herdsman's `adapter-nv-memory.ts`. Only legacy items can be
+//! written, which is all network formation needs.
 
-use crate::{mt::Eui64, Client, Error, Subsystem};
+use std::time::Duration;
+
+use crate::{client, mt::Eui64, Client, Error, Subsystem};
 
 pub mod cmd {
+    pub const RESET_REQ: u8 = 0x00;
     pub const GET_EXT_ADDR: u8 = 0x04;
+    pub const OSAL_NV_ITEM_INIT: u8 = 0x07;
+    pub const OSAL_NV_DELETE: u8 = 0x12;
     pub const OSAL_NV_LENGTH: u8 = 0x13;
     pub const OSAL_NV_READ_EXT: u8 = 0x1C;
+    pub const OSAL_NV_WRITE_EXT: u8 = 0x1D;
     pub const NV_LENGTH: u8 = 0x32;
     pub const NV_READ: u8 = 0x33;
+    pub const RESET_IND: u8 = 0x80;
 }
 
 /// Legacy OSAL NV item IDs.
 pub mod item {
+    pub const STARTUP_OPTION: u16 = 0x0003;
     pub const NIB: u16 = 0x0021;
     pub const NWK_ACTIVE_KEY_INFO: u16 = 0x003A;
+    pub const EXTENDED_PAN_ID: u16 = 0x002D;
+    pub const APS_USE_EXT_PANID: u16 = 0x0047;
     pub const APS_LINK_KEY_TABLE: u16 = 0x004C;
+    pub const HAS_CONFIGURED_ZSTACK3: u16 = 0x0060;
+    pub const PRECFGKEY: u16 = 0x0062;
     pub const PRECFGKEYS_ENABLE: u16 = 0x0063;
     pub const NWKKEY: u16 = 0x0082;
+    pub const PANID: u16 = 0x0083;
+    pub const CHANLIST: u16 = 0x0084;
+    pub const LOGICAL_TYPE: u16 = 0x0087;
+    pub const ZDO_DIRECT_CB: u16 = 0x008F;
     pub const TCLK_SEED: u16 = 0x0101;
 }
+
+/// `osalNvItemInit` created the item; success means it already existed.
+const NV_ITEM_INITIALIZED: u8 = 0x09;
+/// Largest chunk zigbee-herdsman writes in one `osalNvWriteExt`.
+const WRITE_CHUNK: usize = 240;
+/// zigbee-herdsman waits this long for the adapter to come back from a reset.
+pub const RESET_TIMEOUT: Duration = Duration::from_secs(30);
+/// `SYS_RESET_REQ` type: restart the Z-Stack application, keeping the serial link.
+const RESET_SOFT: u8 = 1;
 
 /// Z-Stack 3.x.0 extended table IDs (system id `ZSTACK`).
 pub mod ex {
@@ -55,14 +80,7 @@ pub async fn ext_addr(client: &Client) -> Result<Eui64, Error> {
 
 /// Reads a whole legacy item in pages, or `None` when it does not exist.
 pub async fn read_item(client: &Client, id: u16) -> Result<Option<Vec<u8>>, Error> {
-    let reply = client
-        .request(
-            Subsystem::Sys,
-            cmd::OSAL_NV_LENGTH,
-            id.to_le_bytes().to_vec(),
-        )
-        .await?;
-    let length = le_uint(&reply.data, "SYS_OSAL_NV_LENGTH")? as usize;
+    let length = item_length(client, id).await? as usize;
     if length == 0 {
         return Ok(None);
     }
@@ -84,6 +102,98 @@ pub async fn read_item(client: &Client, id: u16) -> Result<Option<Vec<u8>>, Erro
     }
     value.truncate(length);
     Ok(Some(value))
+}
+
+/// Writes a whole legacy item, creating it with this length when it does not exist.
+pub async fn write_item(client: &Client, id: u16, value: &[u8]) -> Result<(), Error> {
+    let len = u16::try_from(value.len()).map_err(|_| Error::Invalid("NV item too long"))?;
+    if item_length(client, id).await? == 0 {
+        let init_len = value.len().min(WRITE_CHUNK);
+        let mut data = id.to_le_bytes().to_vec();
+        data.extend_from_slice(&len.to_le_bytes());
+        data.push(init_len as u8);
+        data.extend_from_slice(&value[..init_len]);
+        let reply = client
+            .request(Subsystem::Sys, cmd::OSAL_NV_ITEM_INIT, data)
+            .await?;
+        expect_status(
+            &reply.data,
+            cmd::OSAL_NV_ITEM_INIT,
+            &[0, NV_ITEM_INITIALIZED],
+        )?;
+    }
+    for (i, chunk) in value.chunks(WRITE_CHUNK).enumerate() {
+        let mut data = id.to_le_bytes().to_vec();
+        data.extend_from_slice(&((i * WRITE_CHUNK) as u16).to_le_bytes());
+        data.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        data.extend_from_slice(chunk);
+        let reply = client
+            .request(Subsystem::Sys, cmd::OSAL_NV_WRITE_EXT, data)
+            .await?;
+        expect_status(&reply.data, cmd::OSAL_NV_WRITE_EXT, &[0])?;
+    }
+    Ok(())
+}
+
+/// Writes a legacy item only when it differs from `value`, sparing flash wear.
+pub async fn update_item(client: &Client, id: u16, value: &[u8]) -> Result<(), Error> {
+    if read_item(client, id).await?.as_deref() != Some(value) {
+        write_item(client, id, value).await?;
+    }
+    Ok(())
+}
+
+/// Deletes a legacy item; a missing one is not an error.
+pub async fn delete_item(client: &Client, id: u16) -> Result<(), Error> {
+    let len = item_length(client, id).await?;
+    if len == 0 {
+        return Ok(());
+    }
+    let mut data = id.to_le_bytes().to_vec();
+    data.extend_from_slice(&(len as u16).to_le_bytes());
+    let reply = client
+        .request(Subsystem::Sys, cmd::OSAL_NV_DELETE, data)
+        .await?;
+    expect_status(&reply.data, cmd::OSAL_NV_DELETE, &[0, NV_ITEM_INITIALIZED])
+}
+
+/// Restarts the Z-Stack application and waits until it reports it is back.
+pub async fn reset(client: &Client, timeout: Duration) -> Result<(), Error> {
+    let mut events = client.subscribe();
+    client
+        .send_areq(Subsystem::Sys, cmd::RESET_REQ, vec![RESET_SOFT])
+        .await?;
+    client::wait_for_areq(&mut events, timeout, Subsystem::Sys, cmd::RESET_IND, |_| {
+        true
+    })
+    .await?;
+    Ok(())
+}
+
+async fn item_length(client: &Client, id: u16) -> Result<u32, Error> {
+    let reply = client
+        .request(
+            Subsystem::Sys,
+            cmd::OSAL_NV_LENGTH,
+            id.to_le_bytes().to_vec(),
+        )
+        .await?;
+    le_uint(&reply.data, "SYS_OSAL_NV_LENGTH")
+}
+
+fn expect_status(data: &[u8], command: u8, ok: &[u8]) -> Result<(), Error> {
+    match data.first() {
+        Some(status) if ok.contains(status) => Ok(()),
+        Some(&status) => Err(Error::Status {
+            subsystem: Subsystem::Sys,
+            command,
+            status,
+        }),
+        None => Err(Error::Malformed {
+            what: "SYS NV status",
+            len: 0,
+        }),
+    }
 }
 
 /// Reads every entry of a Z-Stack 3.x.0 extended table, stopping at the first missing one.
