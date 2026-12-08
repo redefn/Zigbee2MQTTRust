@@ -9,7 +9,7 @@
 //! | `bridge/state` | out, retained | `{"state":"online"}`, `offline` as Last Will and on stop |
 //! | `bridge/devices` | out, retained | the device list |
 //! | `bridge/event` | out | joins, interviews, leaves |
-//! | `bridge/request/<name>` | in | e.g. `permit_join` with `{"time":60}` |
+//! | `bridge/request/<name>` | in | `permit_join` with `{"time":60}`, `devices`, `networkmap` |
 //! | `bridge/response/<name>` | out | `{"status":"ok","data":...}` or `{"status":"error","error":"..."}` |
 //! | `<device>` | out, retained | the device's state |
 //! | `<device>/set`, `<device>/get` | in | fields to set, fields to read |

@@ -14,6 +14,7 @@ mod form;
 mod interview;
 mod listen;
 mod mqtt;
+mod network_map;
 mod permit_join;
 mod state;
 mod web;

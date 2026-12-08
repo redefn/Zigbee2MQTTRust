@@ -1,0 +1,43 @@
+<main class="network" id="network-map">
+  <div class="network-head">
+    <span class="muted">{% if let Some(text) = scanned %}{{ text }}{% else %}Mapa jeszcze nie była skanowana{% endif %}</span>
+    {% if scanning %}
+    <button type="button" class="btn-ghost is-active" disabled>Skanowanie…</button>
+    {% else %}
+    <button type="button" class="btn-ghost" hx-post="/network/scan" hx-swap="none">Skanuj sieć</button>
+    {% endif %}
+  </div>
+  {% if let Some(svg) = svg %}
+  <svg class="network-svg" viewBox="{{ svg.view_box }}" role="img" aria-label="Mapa sieci Zigbee; ta sama treść jest w liście poniżej">
+    {% for l in svg.links %}
+    <g class="{{ l.class }}">
+      <line x1="{{ l.x1 }}" y1="{{ l.y1 }}" x2="{{ l.x2 }}" y2="{{ l.y2 }}"></line>
+      <text x="{{ l.lx }}" y="{{ l.ly }}" dy="-4">{{ l.label }}</text>
+    </g>
+    {% endfor %}
+    {% for n in svg.nodes %}
+    <g class="{{ n.class }}">
+      <circle cx="{{ n.x }}" cy="{{ n.y }}" r="{{ n.r }}"></circle>
+      <text x="{{ n.x }}" y="{{ n.label_y }}">{{ n.label }}</text>
+    </g>
+    {% endfor %}
+  </svg>
+  <p class="legend muted small">
+    <span class="key link-good">≥ 120 dobre</span>
+    <span class="key link-fair">60–119 słabsze</span>
+    <span class="key link-weak">&lt; 60 słabe</span>
+    · liczba „a/b”: jakość zmierzona przez każdą ze stron
+  </p>
+  <ul class="network-list">
+    {% for r in rows %}
+    <li>
+      <div class="network-row-head"><strong>{{ r.name }}</strong><span class="muted small">{{ r.kind }} · {{ r.details }}</span></div>
+      <div class="muted small">Sąsiedzi: {{ r.neighbors }}</div>
+      {% if let Some(p) = r.problem %}<div class="problem small">{{ p }}</div>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">Skanowanie pyta koordynator i każdy router o tablicę sąsiadów. Przy kilku routerach trwa kilkanaście sekund.</p>
+  {% endif %}
+</main>

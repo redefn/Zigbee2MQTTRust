@@ -25,6 +25,7 @@ use crate::control;
 use crate::database::{Database, Device, NwkUpdate};
 use crate::interview::Interviewer;
 use crate::mqtt::{Publisher, Request};
+use crate::network_map::{self, NetworkMap};
 use crate::state::{show, StateStore, SAVE_INTERVAL};
 use crate::zcl_request::ZclClient;
 use znp::{Client, Frame, FrameType};
@@ -75,6 +76,9 @@ pub async fn listen(
         af: Af::new(client.clone()),
         zcl: ZclClient::new(client.clone()),
         interviewer: Interviewer::new(client, coordinator),
+        zdo: znp::zdo::Zdo::new(client.clone()),
+        coordinator,
+        mapping: false,
         db: &mut db,
         store: &mut store,
         config,
@@ -109,6 +113,7 @@ enum Done {
         ieee: Eui64,
         answered: bool,
     },
+    NetworkMap(NetworkMap),
 }
 
 struct Bridge<'a> {
@@ -129,6 +134,10 @@ struct Bridge<'a> {
     done: mpsc::UnboundedSender<Done>,
     /// Closes joining opened over MQTT when its time is up.
     permit_join: Option<JoinHandle<()>>,
+    zdo: znp::zdo::Zdo,
+    coordinator: Eui64,
+    /// A network map scan is running.
+    mapping: bool,
 }
 
 impl Bridge<'_> {
@@ -339,6 +348,21 @@ impl Bridge<'_> {
                     }
                 }
             }
+            Done::NetworkMap(map) => {
+                self.mapping = false;
+                tracing::info!(
+                    devices = map.nodes.len(),
+                    links = map.links.len(),
+                    took = ?map.took,
+                    "network map scanned"
+                );
+                if let Some(mqtt) = &self.mqtt {
+                    mqtt.response("networkmap", Ok(map.to_json())).await;
+                }
+                if let Some(web) = &self.web {
+                    web.set_network_map(map);
+                }
+            }
             Done::Check { ieee, answered } => {
                 tracing::debug!(%ieee, answered, "availability check");
                 if let Some(online) = self.availability.checked(ieee, answered, Instant::now()) {
@@ -470,6 +494,11 @@ impl Bridge<'_> {
 
     async fn bridge_request(&mut self, name: &str, payload: &[u8]) {
         let result = match name {
+            // Answered when the scan is done, see `Done::NetworkMap`.
+            "networkmap" => match self.network_map() {
+                Ok(()) => return,
+                Err(err) => Err(err),
+            },
             "permit_join" => self.permit_join(payload).await,
             "devices" => {
                 self.publish_devices().await;
@@ -480,6 +509,38 @@ impl Bridge<'_> {
         if let Some(mqtt) = &self.mqtt {
             mqtt.response(name, result).await;
         }
+    }
+
+    /// Starts a network map scan in the background, one at a time.
+    fn network_map(&mut self) -> Result<(), String> {
+        if self.mapping {
+            return Err("a network map scan is already running".into());
+        }
+        self.mapping = true;
+        if let Some(web) = &self.web {
+            web.set_scanning();
+        }
+        let known: Vec<network_map::Known> = self
+            .db
+            .iter()
+            .flat_map(|db| db.devices())
+            .filter(|d| d.device_type != crate::database::DeviceType::Coordinator)
+            .map(|d| network_map::Known {
+                ieee: d.ieee_addr,
+                nwk_addr: d.nwk_addr,
+                name: self.topic(d.ieee_addr),
+                model: control::definition(d)
+                    .map(|def| def.model.to_string())
+                    .or_else(|| d.model_id.clone()),
+            })
+            .collect();
+        tracing::info!("scanning the network map");
+        let (zdo, coordinator, done) = (self.zdo.clone(), self.coordinator, self.done.clone());
+        tokio::spawn(async move {
+            let map = network_map::scan(&zdo, coordinator, &known).await;
+            let _ = done.send(Done::NetworkMap(map));
+        });
+        Ok(())
     }
 
     /// `{"time": 60}` (1–254 s) opens joining, `{"time": 0}` closes it.

@@ -52,12 +52,15 @@ pub struct DeviceView {
 enum Change {
     Device(Eui64),
     Error(String),
+    /// A network map scan started or finished.
+    Network,
     /// The device list changed: pages load again.
     Reload,
 }
 
 pub struct Shared {
     devices: RwLock<Vec<DeviceView>>,
+    network: RwLock<network::Network>,
     changes: broadcast::Sender<Change>,
     requests: mpsc::Sender<Request>,
 }
@@ -66,6 +69,7 @@ impl Shared {
     pub fn new(requests: mpsc::Sender<Request>) -> Arc<Self> {
         Arc::new(Self {
             devices: RwLock::new(vec![]),
+            network: Default::default(),
             changes: broadcast::channel(64).0,
             requests,
         })
@@ -100,6 +104,20 @@ impl Shared {
         }
     }
 
+    pub fn set_scanning(&self) {
+        self.network.write().unwrap().scanning = true;
+        let _ = self.changes.send(Change::Network);
+    }
+
+    /// The last scan's result, kept in memory only.
+    pub fn set_network_map(&self, map: crate::network_map::NetworkMap) {
+        *self.network.write().unwrap() = network::Network {
+            map: Some((map, tokio::time::Instant::now())),
+            scanning: false,
+        };
+        let _ = self.changes.send(Change::Network);
+    }
+
     pub fn error(&self, text: String) {
         let _ = self.changes.send(Change::Error(text));
     }
@@ -117,6 +135,8 @@ pub async fn serve(listen: SocketAddr, shared: Arc<Shared>) -> anyhow::Result<()
         .route("/set/{ieee}", post(set))
         .route("/room-off", post(room_off))
         .route("/permit-join", post(permit_join))
+        .route("/network", get(network_page))
+        .route("/network/scan", post(network_scan))
         .route("/events", get(events))
         .route("/static/{file}", get(asset))
         .with_state(shared);
@@ -536,6 +556,20 @@ async fn permit_join(Ax(shared): Ax<Arc<Shared>>) -> Response {
     }
 }
 
+async fn network_page(Ax(shared): Ax<Arc<Shared>>) -> Response {
+    let body = network::body(&shared.network.read().unwrap());
+    render(&network::NetworkPage { body })
+}
+
+/// The result reaches open pages over Server-Sent Events.
+async fn network_scan(Ax(shared): Ax<Arc<Shared>>) -> StatusCode {
+    let request = Request::Bridge {
+        name: "networkmap".into(),
+        payload: b"{}".to_vec(),
+    };
+    send(&shared, request).await
+}
+
 /// The fragments that change with a device's state: its tiles, its open
 /// sheets and the summary.
 fn device_fragments(shared: &Shared, ieee: Eui64) -> Option<String> {
@@ -560,6 +594,13 @@ async fn events(Ax(shared): Ax<Arc<Shared>>) -> impl IntoResponse {
                     Some(html) => Event::default().event("update").data(html),
                     None => continue,
                 },
+                Ok(Change::Network) => {
+                    let body = network::body(&shared.network.read().unwrap());
+                    match body.render() {
+                        Ok(html) => Event::default().event("update").data(html),
+                        Err(_) => continue,
+                    }
+                }
                 Ok(Change::Error(text)) => {
                     let html = Toast { text }.render().unwrap_or_default();
                     Event::default().event("update").data(html)
@@ -597,5 +638,6 @@ async fn asset(Path(file): Path<String>) -> Response {
         .into_response()
 }
 
+mod network;
 #[cfg(test)]
 mod tests;
