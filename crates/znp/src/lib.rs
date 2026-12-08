@@ -14,6 +14,7 @@ pub mod commission;
 pub mod mt;
 pub mod nv;
 mod queue;
+pub mod restore;
 pub mod transport;
 pub mod zdo;
 

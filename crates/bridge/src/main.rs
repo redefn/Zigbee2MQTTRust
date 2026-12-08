@@ -77,8 +77,14 @@ struct Args {
     /// Erase the adapter and form a new network. Everything the adapter knew,
     /// paired devices included, is lost. An adapter that already has a network
     /// needs --backup as well, which saves it first.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "restore")]
     form_network: bool,
+    /// Erase the adapter and restore this backup (`coordinator_backup.json` from
+    /// z2m-rs or Zigbee2MQTT) onto it, then start the network. Frame counters
+    /// are raised by 2500. An adapter that already has a network needs --backup
+    /// to another file as well, which saves it first.
+    #[arg(long, value_name = "PATH")]
+    restore: Option<std::path::PathBuf>,
     /// Channel for --form-network (11-26); 11 by default, like Zigbee2MQTT.
     #[arg(long, value_name = "CHANNEL", requires = "form_network",
           value_parser = clap::value_parser!(u8).range(11..=26))]
@@ -149,14 +155,22 @@ async fn main() -> anyhow::Result<()> {
     let mut device = mt::device_info(&client).await?;
     tracing::info!(ieee = %device.ieee, state = device.device_state, configured, "adapter state");
 
-    if args.form_network && configured && args.backup.is_none() {
+    // Read before anything is written: --backup may not overwrite it.
+    let restore_from = args.restore.as_deref().map(backup::load).transpose()?;
+    let erases = args.form_network || restore_from.is_some();
+    if erases && configured && args.backup.is_none() {
         bail!(
-            "the adapter already has a network; --form-network erases it, \
+            "the adapter already has a network; --form-network and --restore erase it, \
              add --backup PATH to save it first"
         );
     }
+    if let (Some(from), Some(to)) = (&args.restore, &args.backup) {
+        if std::fs::canonicalize(from).ok() == std::fs::canonicalize(to).ok() {
+            bail!("--backup must name another file than --restore");
+        }
+    }
     // A network about to be erased need not be started.
-    if args.start && !args.form_network && device.device_state != mt::DEV_ZB_COORD {
+    if args.start && !erases && device.device_state != mt::DEV_ZB_COORD {
         if !configured {
             bail!("the adapter has no commissioned network; add --form-network to form one");
         }
@@ -164,11 +178,25 @@ async fn main() -> anyhow::Result<()> {
         device = mt::device_info(&client).await?;
     }
 
+    let mut current = None;
     if let Some(path) = &args.backup {
         if !configured {
             bail!("the adapter has no commissioned network to back up");
         }
-        backup::run(&client, path, db.as_ref()).await?;
+        current = Some(backup::run(&client, path, db.as_ref()).await?);
+    }
+
+    if let Some(target) = &restore_from {
+        if let Some(current) = &current {
+            if current.extended_pan_id == target.extended_pan_id
+                && current.pan_id == target.pan_id
+                && current.network_key == target.network_key
+            {
+                bail!("the adapter already holds this network; nothing to restore (use --start)");
+            }
+        }
+        form::restore(&client, target).await?;
+        device = mt::device_info(&client).await?;
     }
 
     if args.form_network {

@@ -1,7 +1,6 @@
 //! Z-Stack NV memory: legacy OSAL items and Z-Stack 3.x.0 extended tables.
 //!
-//! Follows zigbee-herdsman's `adapter-nv-memory.ts`. Only legacy items can be
-//! written, which is all network formation needs.
+//! Follows zigbee-herdsman's `adapter-nv-memory.ts`.
 
 use std::time::Duration;
 
@@ -16,15 +15,19 @@ pub mod cmd {
     pub const OSAL_NV_READ_EXT: u8 = 0x1C;
     pub const OSAL_NV_WRITE_EXT: u8 = 0x1D;
     pub const NV_LENGTH: u8 = 0x32;
+    pub const NV_CREATE: u8 = 0x30;
     pub const NV_READ: u8 = 0x33;
+    pub const NV_WRITE: u8 = 0x34;
     pub const RESET_IND: u8 = 0x80;
 }
 
 /// Legacy OSAL NV item IDs.
 pub mod item {
+    pub const EXTADDR: u16 = 0x0001;
     pub const STARTUP_OPTION: u16 = 0x0003;
     pub const NIB: u16 = 0x0021;
     pub const NWK_ACTIVE_KEY_INFO: u16 = 0x003A;
+    pub const NWK_ALTERN_KEY_INFO: u16 = 0x003B;
     pub const EXTENDED_PAN_ID: u16 = 0x002D;
     pub const APS_USE_EXT_PANID: u16 = 0x0047;
     pub const APS_LINK_KEY_TABLE: u16 = 0x004C;
@@ -210,6 +213,35 @@ pub async fn read_ex_table(
         }
     }
     Ok(entries)
+}
+
+/// Writes one entry of a Z-Stack 3.x.0 extended table, creating it when missing.
+pub async fn write_ex_entry(
+    client: &Client,
+    sys_id: u8,
+    item_id: u16,
+    sub_id: u16,
+    value: &[u8],
+) -> Result<(), Error> {
+    let len = u8::try_from(value.len()).map_err(|_| Error::Invalid("NV table entry too long"))?;
+    let mut key = vec![sys_id];
+    key.extend_from_slice(&item_id.to_le_bytes());
+    key.extend_from_slice(&sub_id.to_le_bytes());
+    let reply = client
+        .request(Subsystem::Sys, cmd::NV_LENGTH, key.clone())
+        .await?;
+    if le_uint(&reply.data, "SYS_NV_LENGTH")? == 0 {
+        let mut data = key.clone();
+        data.extend_from_slice(&u32::from(len).to_le_bytes());
+        let reply = client.request(Subsystem::Sys, cmd::NV_CREATE, data).await?;
+        expect_status(&reply.data, cmd::NV_CREATE, &[0])?;
+    }
+    let mut data = key;
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.push(len);
+    data.extend_from_slice(value);
+    let reply = client.request(Subsystem::Sys, cmd::NV_WRITE, data).await?;
+    expect_status(&reply.data, cmd::NV_WRITE, &[0])
 }
 
 async fn read_ex_entry(

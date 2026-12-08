@@ -1,8 +1,10 @@
 //! `--form-network`: erase the adapter and form a new network with
 //! Zigbee2MQTT's defaults (channel 11, extended PAN ID = coordinator IEEE
-//! address, random PAN ID and network key).
+//! address, random PAN ID and network key). `--restore`: erase the adapter
+//! and put a backed-up network on it.
 
 use anyhow::Context;
+use znp::backup::Backup;
 use znp::commission::{self, NetworkOptions, Timing};
 use znp::Client;
 
@@ -57,6 +59,35 @@ pub async fn run(client: &Client, options: &NetworkOptions) -> anyhow::Result<()
         channel = info.channel,
         "new network formed; devices of the old network must be paired again. \
          Run with --backup to save the new network key"
+    );
+    Ok(())
+}
+
+pub async fn restore(client: &Client, backup: &Backup) -> anyhow::Result<()> {
+    tracing::warn!(
+        pan_id = format!("0x{:04x}", backup.pan_id),
+        channel = backup.channel,
+        devices = backup.devices.len(),
+        "erasing the adapter and restoring the backup"
+    );
+    // A throwaway network that makes Z-Stack allocate its tables; random so
+    // it cannot clash with the network being restored.
+    let mut provisional = options(znp::mt::Eui64([0; 8]), None, None)?;
+    let mut random = [0u8; 9];
+    getrandom::fill(&mut random).map_err(|err| anyhow::anyhow!("no randomness: {err}"))?;
+    provisional.extended_pan_id = znp::mt::Eui64(random[..8].try_into().expect("8 bytes"));
+    // Never all ones nor all zeros.
+    provisional.extended_pan_id.0[7] &= 0x7F;
+    provisional.extended_pan_id.0[0] |= 0x01;
+    provisional.channels = vec![11 + random[8] % 16];
+    let info = znp::restore::restore(client, backup, &provisional, Timing::default())
+        .await
+        .context("restoring the backup")?;
+    tracing::info!(
+        pan_id = format!("0x{:04x}", info.pan_id),
+        ext_pan_id = %info.ext_pan_id,
+        channel = info.channel,
+        "backup restored and network started"
     );
     Ok(())
 }

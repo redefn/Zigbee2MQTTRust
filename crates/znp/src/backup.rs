@@ -206,7 +206,7 @@ fn link_key(
 /// A field of an NV structure. Z-Stack builds differ in whether 16- and 32-bit
 /// fields are 2-byte aligned; zigbee-herdsman tells them apart by length.
 #[derive(Clone, Copy)]
-enum Field {
+pub(crate) enum Field {
     U8,
     U16,
     U32,
@@ -215,7 +215,11 @@ enum Field {
 
 /// Byte offsets of every field in `data`, which must be the unaligned or the
 /// aligned length of `fields`.
-fn layout(fields: &[Field], data: &[u8], what: &'static str) -> Result<Vec<usize>, Error> {
+pub(crate) fn layout(
+    fields: &[Field],
+    data: &[u8],
+    what: &'static str,
+) -> Result<Vec<usize>, Error> {
     let place = |aligned: bool| {
         let mut offset = 0;
         let mut offsets = Vec::with_capacity(fields.len());
@@ -293,7 +297,7 @@ use Field::{Bytes, U16, U32, U8};
 /// `nwkKeyDescriptor` as nested in the NIB: never padded.
 const KEY_DESCRIPTOR: usize = 17;
 
-const NIB_FIELDS: &[Field] = &[
+pub(crate) const NIB_FIELDS: &[Field] = &[
     U8,
     U8,
     U8,
