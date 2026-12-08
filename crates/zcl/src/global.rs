@@ -245,6 +245,9 @@ fn write_typed(out: &mut Vec<u8>, value: &Value) -> Result<(), Error> {
 
 /// Write / Configure Reporting responses: a single SUCCESS byte when all
 /// records succeeded, otherwise one record per failed attribute.
+/// The failed records of a Write Attributes or Configure Reporting response.
+/// All-success is a lone SUCCESS byte, but some devices (the Tuya TS110E) send
+/// a full record with SUCCESS instead; those are dropped, as herdsman does.
 fn status_records(r: &mut Reader, with_direction: bool) -> Result<Vec<AttributeStatus>, Error> {
     let mut failed = vec![];
     while !r.is_empty() {
@@ -255,10 +258,10 @@ fn status_records(r: &mut Reader, with_direction: bool) -> Result<Vec<AttributeS
         if with_direction {
             r.u8()?;
         }
-        failed.push(AttributeStatus {
-            status,
-            attribute: r.u16()?,
-        });
+        let attribute = r.u16()?;
+        if !status.is_success() {
+            failed.push(AttributeStatus { status, attribute });
+        }
     }
     Ok(failed)
 }
@@ -352,6 +355,25 @@ mod tests {
                 status: Status::SUCCESS,
             },
             &[0x0A, 0x00],
+        );
+    }
+
+    #[test]
+    fn success_records_are_not_failures() {
+        let decode = |payload: &[u8]| {
+            GlobalCommand::parse(id::CONFIGURE_REPORTING_RESPONSE, payload).unwrap()
+        };
+        // The TS110E answers On/Off reporting with a full SUCCESS record.
+        assert_eq!(
+            decode(&[0x00, 0x00, 0x00, 0x00]),
+            GlobalCommand::ConfigureReportingResponse(vec![])
+        );
+        assert_eq!(
+            decode(&[0x00, 0x00, 0x00, 0x00, 0x8C, 0x00, 0x00, 0xF0]),
+            GlobalCommand::ConfigureReportingResponse(vec![AttributeStatus {
+                status: Status::UNREPORTABLE_ATTRIBUTE,
+                attribute: 0xF000,
+            }])
         );
     }
 

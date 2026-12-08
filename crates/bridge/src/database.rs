@@ -219,6 +219,32 @@ impl Database {
     /// Writes the file if anything changed since it was read or last saved:
     /// to `<path>.tmp` first, then renamed over it, so a crash or power loss
     /// leaves either the old or the new file, never half of one.
+    /// Takes what configure recorded (binds and reporting of each endpoint,
+    /// `meta.configured`) from `configured`, a copy of a stored record, and
+    /// keeps the rest of the stored one: its address may have changed while
+    /// configure ran. Returns false when the device is no longer stored.
+    pub fn set_configured(&mut self, configured: &Device) -> bool {
+        let Some(stored) = self.records.iter_mut().find_map(|record| match record {
+            Record::Device(d) if d.ieee_addr == configured.ieee_addr => Some(d),
+            _ => None,
+        }) else {
+            return false;
+        };
+        for (id, endpoint) in &configured.endpoints {
+            if let Some(target) = stored.endpoints.get_mut(id) {
+                target.binds.clone_from(&endpoint.binds);
+                target
+                    .configured_reportings
+                    .clone_from(&endpoint.configured_reportings);
+            }
+        }
+        if let Some(key) = configured.meta.get("configured") {
+            stored.meta.insert("configured".into(), key.clone());
+        }
+        self.changed = true;
+        true
+    }
+
     pub fn save_if_changed(&mut self) -> anyhow::Result<bool> {
         if !self.changed {
             return Ok(false);
@@ -393,6 +419,36 @@ mod tests {
 
         let mut empty = Database::load(_dir.path().join("empty.db")).unwrap();
         assert_eq!(empty.upsert(new), 1);
+    }
+
+    #[test]
+    fn set_configured_takes_binds_reporting_and_key_only() {
+        let (_dir, mut db) = load_fixture();
+        let ieee = DIMMER.parse().unwrap();
+        let mut configured = db.device(ieee).unwrap().clone();
+        let bind = serde_json::json!({"cluster": 8, "type": "endpoint"});
+        configured
+            .endpoints
+            .get_mut(&2)
+            .unwrap()
+            .binds
+            .push(bind.clone());
+        configured.meta.insert("configured".into(), 1.into());
+        configured.nwk_addr = 0x9999;
+        configured.model_id = Some("other".into());
+        // The device announced a new address meanwhile.
+        db.set_nwk_addr(ieee, 0x1234);
+
+        assert!(db.set_configured(&configured));
+        let stored = db.device(ieee).unwrap();
+        assert_eq!(stored.endpoints[&2].binds, [bind]);
+        assert_eq!(stored.meta["configured"], 1);
+        assert_eq!(stored.nwk_addr, 0x1234);
+        assert_eq!(stored.model_id.as_deref(), Some("TS110E"));
+        assert!(db.save_if_changed().unwrap());
+
+        configured.ieee_addr = "0x0000000000000001".parse().unwrap();
+        assert!(!db.set_configured(&configured));
     }
 
     #[test]

@@ -103,8 +103,12 @@ Done. With `--listen --database`, a trust-center indication or announce from a d
 `--interview <addr>` repeats steps 1–2 for a device in the database and logs what differs from its record,
 changing nothing. On the real dimmer the result matches the record Zigbee2MQTT wrote.
 
-Not done: unknown devices are stored but nothing marks them unsupported (phase 3 lists them as such); the
-configure of already known devices is not re-run when a definition's `configure_key` changes.
+Unknown devices are stored and listed with `supported: false` (phase 3). Known devices are configured again, as
+Zigbee2MQTT does, when `meta.configured` differs from their definition's `configure_key`: at start and when such a
+device announces itself. It runs in the background; only binds, reporting and the key are written back, so an
+address change meanwhile is kept. A failure is retried at the next announce or start, never in a loop. A record
+Zigbee2MQTT configured holds its own hash there, so z2m-rs configures such a device once more (the steps are
+idempotent); after a rollback Zigbee2MQTT does the same.
 
 ### 2.7 Device definitions (`devices`)
 
