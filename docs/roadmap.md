@@ -16,7 +16,7 @@ quirks. Home Assistant discovery is not planned: the old installation ran with `
 | 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | done (#2–#5) |
 | 3 | MQTT API, daemon, web interface (htmx) | done (#6–#11), running on the Pi Zero W; a day unattended left |
 | 4 | Network formation, coordinator backup and restore | backup (4.1) verified on hardware; formation (4.2) and restore (4.3) in code, hardware tests left |
-| 5 | More devices, groups, OTA, network map, scenes and automations | later |
+| 5 | Network map, more devices, groups, OTA, scenes and automations | network map (5.1) in code, hardware check left |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
 Network formation is not in phases 2 or 3: the existing network, formed by Zigbee2MQTT, already resumes with
@@ -60,7 +60,7 @@ Requests are ZNP SREQs whose real answers arrive later as AREQs; correlate them 
 | Active endpoints | 0x05 | 0x85 |
 | Bind | 0x21 | 0xA1 |
 | Mgmt leave | 0x34 | (status via SRSP + leave indication) |
-| Mgmt LQI | 0x31 | (phase 5, network map) |
+| Mgmt LQI | 0x31 | 0xB1 (phase 5.1, network map) |
 
 Indications to handle: end device announce (0xC1), trust-center device indication (0xCA), leave (0xC9),
 permit-join state (0xCB), source route (0xC4).
@@ -319,3 +319,38 @@ suggests `--start`. `--restore` and `--form-network` exclude each other.
 Tests: table serialisation against hand-checked bytes (aligned and packed), seed shift recovery, NIB patching, a
 backup larger than the tables, Zigbee2MQTT's JSON, and a round trip on the fake adapter: restore, back up again,
 compare (equal except the counters, which are 2500 higher).
+
+## Phase 5: network map and more devices
+
+Order, decided 2026-12-08: the network map first, since it is useful with the one dimmer already; then more
+devices, starting with plugs and relays (On/Off with Electrical Measurement 0x0B04 and Metering 0x0702). Groups,
+OTA, scenes and automations come after those, when there are several devices to group or automate.
+
+### 5.1 Network map
+
+Done in code, not yet run on hardware. The map is read from neighbour tables (ZDO Mgmt LQI), as Zigbee2MQTT's
+`networkmap` does, without the routing tables (Mgmt Rtg), which add little on a network this size:
+
+- `znp`: `Zdo::mgmt_lqi(addr, start)` sends `ZDO_MGMT_LQI_REQ` (0x31) and parses `ZDO_MGMT_LQI_RSP` (0xB1): 22-byte
+  entries with extended PAN ID, IEEE and network address, device type, receiver-on-when-idle, relationship,
+  depth and LQI. `Zdo::neighbors(addr)` reads the whole table page by page and stops on an empty page.
+- Scan (`crates/bridge/src/network_map.rs`): the coordinator's table first, then each router found, breadth
+  first; each table is asked for twice before the router is marked failed. End devices are not asked: sleepy
+  ones would not answer, and they appear in their parents' and neighbours' tables. An entry becomes a link from
+  the neighbour to the device whose table lists it, with the LQI that device measured. Entries for previous
+  children (devices that moved to another parent) are dropped; an entry without an IEEE address is matched to a
+  known device by network address. Known devices in no table are listed without links, so a missing one shows.
+- MQTT: `bridge/request/networkmap` starts a scan in the background (one at a time) and answers on
+  `bridge/response/networkmap` with `{"nodes":[{ieee_address, network_address, type, name, model, failed}],
+  "links":[{source, target, lqi, depth, relationship}]}` when it is done. No Graphviz or PlantUML output.
+- Web interface: `/network` ("Sieć" on the home page) draws the last map as SVG on the server, a radial tree
+  with the coordinator in the middle and each device around its parent; one line per pair of devices, labelled
+  with both sides' LQI (`170/180`) and coloured by the weaker one (≥ 120, 60–119, below 60, the last dashed).
+  Below it the same as a list, with failed tables and devices missing from the tables. "Skanuj sieć" starts a
+  scan; the result reaches open pages over Server-Sent Events. The map is kept in memory only.
+
+Tests: Mgmt LQI parsing (types, unknown receiver state, truncated and failed answers), paging against the fake
+coordinator, the scan on fake tables (routers asked once, end devices never, retry then failure, stale entries,
+unknown IEEE addresses resolved), JSON, the page before, during and after a scan, and the layout.
+
+Left: a scan on the real network, its time and the dimmer's LQI recorded here.

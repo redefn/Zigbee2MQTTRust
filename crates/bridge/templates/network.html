@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121417">
+<title>Sieć</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/htmx.min.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <a class="btn-round" href="/" aria-label="Wróć do domu">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+    </a>
+    <div class="top-text">
+      <h1>Sieć</h1>
+      <span class="summary">Sąsiedzi każdego routera i jakość łącza (LQI, 0–255)</span>
+    </div>
+  </header>
+  {{ body|safe }}
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

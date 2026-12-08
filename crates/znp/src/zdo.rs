@@ -101,6 +101,57 @@ pub struct SimpleDescriptor {
     pub output_clusters: Vec<u16>,
 }
 
+/// How a neighbour relates to the device whose table lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relationship {
+    Parent,
+    Child,
+    Sibling,
+    /// Neither: a router heard nearby.
+    None,
+    /// A child that has left or moved to another parent.
+    PreviousChild,
+    Unknown(u8),
+}
+
+impl From<u8> for Relationship {
+    fn from(bits: u8) -> Self {
+        match bits {
+            0 => Self::Parent,
+            1 => Self::Child,
+            2 => Self::Sibling,
+            3 => Self::None,
+            4 => Self::PreviousChild,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// One entry of a router's neighbour table (Mgmt LQI answer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Neighbor {
+    pub ext_pan_id: Eui64,
+    /// All zeros or all ones when the router does not know it.
+    pub ieee: Eui64,
+    pub nwk_addr: u16,
+    pub logical_type: LogicalType,
+    /// `None` when the router does not know.
+    pub rx_on_when_idle: Option<bool>,
+    pub relationship: Relationship,
+    pub depth: u8,
+    /// Link quality of frames received from the neighbour, 0–255.
+    pub lqi: u8,
+}
+
+/// One page of a neighbour table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LqiPage {
+    /// Entries in the whole table.
+    pub total: u8,
+    pub start: u8,
+    pub neighbors: Vec<Neighbor>,
+}
+
 /// Where a bound cluster sends its reports and commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindTarget {
@@ -306,6 +357,41 @@ fn parse_simple_descriptor(data: &[u8]) -> Result<SimpleDescriptor, Error> {
     })
 }
 
+fn parse_lqi(data: &[u8]) -> Result<LqiPage, Error> {
+    let mut r = answer(data, "ZDO_MGMT_LQI_RSP", zdo::MGMT_LQI_RSP)?;
+    let total = r.u8()?;
+    let start = r.u8()?;
+    let count = r.u8()?;
+    let neighbors = (0..count)
+        .map(|_| {
+            let ext_pan_id = r.eui64()?;
+            let ieee = r.eui64()?;
+            let nwk_addr = r.u16()?;
+            let bits = r.u8()?;
+            let _permit_join = r.u8()?;
+            Ok(Neighbor {
+                ext_pan_id,
+                ieee,
+                nwk_addr,
+                logical_type: LogicalType::from(bits & 0x03),
+                rx_on_when_idle: match (bits >> 2) & 0x03 {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                },
+                relationship: Relationship::from((bits >> 4) & 0x07),
+                depth: r.u8()?,
+                lqi: r.u8()?,
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(LqiPage {
+        total,
+        start,
+        neighbors,
+    })
+}
+
 #[derive(Clone)]
 pub struct Zdo {
     client: Client,
@@ -399,6 +485,31 @@ impl Zdo {
             )
             .await?;
         answer_status(&answer.data, "ZDO_UNBIND_RSP", zdo::UNBIND_RSP)
+    }
+
+    /// One page of the neighbour table of the router (or coordinator) at
+    /// `addr`, from entry `start`.
+    pub async fn mgmt_lqi(&self, addr: u16, start: u8) -> Result<LqiPage, Error> {
+        let mut data = addr.to_le_bytes().to_vec();
+        data.push(start);
+        let answer = self
+            .exchange(addr, zdo::MGMT_LQI_REQ, data, zdo::MGMT_LQI_RSP, from(addr))
+            .await?;
+        parse_lqi(&answer.data)
+    }
+
+    /// The whole neighbour table of the router at `addr`, page by page.
+    pub async fn neighbors(&self, addr: u16) -> Result<Vec<Neighbor>, Error> {
+        let mut all = Vec::new();
+        loop {
+            let page = self.mgmt_lqi(addr, all.len() as u8).await?;
+            let added = page.neighbors.len();
+            all.extend(page.neighbors);
+            // An empty page would ask for the same entries again.
+            if added == 0 || all.len() >= page.total as usize {
+                return Ok(all);
+            }
+        }
     }
 
     /// Asks the device at `addr` to leave the network, keeping its children.
@@ -591,6 +702,51 @@ mod tests {
         assert_eq!(
             encoded[13..],
             [ADDR_MODE_GROUP, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 0xff]
+        );
+    }
+
+    fn lqi_entry(ieee: Eui64, nwk: u16, bits: u8, depth: u8, lqi: u8) -> Vec<u8> {
+        let mut out = vec![0xdd; 8];
+        out.extend_from_slice(&ieee.0);
+        out.extend_from_slice(&nwk.to_le_bytes());
+        out.extend_from_slice(&[bits, 0x02, depth, lqi]);
+        out
+    }
+
+    #[test]
+    fn parses_mgmt_lqi_page() {
+        // Coordinator's table: entries 1-2 of 3, a router sibling and a sleepy child.
+        let mut data = vec![0x00, 0x00, 0x00, 3, 1, 2];
+        data.extend(lqi_entry(IEEE, 0x1a2b, 0x25, 1, 180));
+        data.extend(lqi_entry(Eui64([0xff; 8]), 0x3c4d, 0x1a, 2, 40));
+        let page = parse_lqi(&data).unwrap();
+        assert_eq!((page.total, page.start), (3, 1));
+        let [router, child] = &page.neighbors[..] else {
+            panic!("{page:?}")
+        };
+        assert_eq!(router.ieee, IEEE);
+        assert_eq!(router.ext_pan_id, Eui64([0xdd; 8]));
+        assert_eq!(router.nwk_addr, 0x1a2b);
+        assert_eq!(router.logical_type, LogicalType::Router);
+        assert_eq!(router.rx_on_when_idle, Some(true));
+        assert_eq!(router.relationship, Relationship::Sibling);
+        assert_eq!((router.depth, router.lqi), (1, 180));
+        assert_eq!(child.logical_type, LogicalType::EndDevice);
+        assert_eq!(child.rx_on_when_idle, None);
+        assert_eq!(child.relationship, Relationship::Child);
+        assert_eq!(child.lqi, 40);
+
+        assert!(parse_lqi(&data[..data.len() - 1]).is_err());
+        let err = parse_lqi(&[0x2b, 0x1a, status::NOT_SUPPORTED]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Status {
+                    status: status::NOT_SUPPORTED,
+                    ..
+                }
+            ),
+            "{err}"
         );
     }
 

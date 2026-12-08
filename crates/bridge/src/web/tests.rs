@@ -219,3 +219,111 @@ fn offline_devices_say_so() {
     d.last_seen = None;
     assert_eq!(availability_text(&d), "Nieznana");
 }
+
+fn network_map() -> crate::network_map::NetworkMap {
+    use crate::network_map::{Kind, Link, NetworkMap, Node};
+    use znp::zdo::Relationship;
+    let coordinator: Eui64 = "0x00124b0012345678".parse().unwrap();
+    let dimmer: Eui64 = DIMMER.parse().unwrap();
+    let sensor: Eui64 = "0x0303030303030303".parse().unwrap();
+    let gone: Eui64 = "0x0404040404040404".parse().unwrap();
+    let node = |ieee, nwk_addr, kind, name: &str, parent| Node {
+        ieee,
+        nwk_addr,
+        kind,
+        name: name.into(),
+        model: None,
+        known: true,
+        failed: None,
+        parent,
+    };
+    let link = |source, target, lqi| Link {
+        source,
+        target,
+        lqi,
+        depth: 1,
+        relationship: Relationship::Child,
+    };
+    NetworkMap {
+        nodes: vec![
+            node(coordinator, 0, Kind::Coordinator, "Coordinator", None),
+            Node {
+                failed: Some("timeout".into()),
+                ..node(
+                    dimmer,
+                    0x1a2b,
+                    Kind::Router,
+                    "Living room dimmer",
+                    Some(coordinator),
+                )
+            },
+            node(sensor, 0x5e6f, Kind::EndDevice, "Sensor", Some(coordinator)),
+            node(gone, 0x7a8b, Kind::Unknown, "Gone", None),
+        ],
+        links: vec![
+            link(dimmer, coordinator, 180),
+            link(coordinator, dimmer, 170),
+            link(sensor, coordinator, 40),
+        ],
+        took: std::time::Duration::from_secs(3),
+    }
+}
+
+#[tokio::test]
+async fn network_page_before_and_after_a_scan() {
+    let (shared, mut rx) = shared(vec![]);
+    let html = body(network_page(Ax(shared.clone())).await).await;
+    assert!(html.contains("Mapa jeszcze nie była skanowana"), "{html}");
+    assert!(!html.contains("<svg class=\"network-svg\""));
+
+    assert_eq!(
+        network_scan(Ax(shared.clone())).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        matches!(rx.recv().await.unwrap(), Request::Bridge { name, .. } if name == "networkmap")
+    );
+    let mut changes = shared.changes.subscribe();
+    shared.set_scanning();
+    assert!(matches!(changes.recv().await.unwrap(), Change::Network));
+    let html = network::body(&shared.network.read().unwrap())
+        .render()
+        .unwrap();
+    assert!(html.contains("Skanowanie…") && html.contains(r#"id="network-map""#));
+
+    shared.set_network_map(network_map());
+    let html = body(network_page(Ax(shared.clone())).await).await;
+    assert!(html.contains("Zeskanowano teraz · 3 s"), "{html}");
+    assert!(html.contains("Skanuj sieć"));
+    // One line per pair, both sides' measures; colour by the weaker.
+    assert_eq!(html.matches("<line").count(), 2, "{html}");
+    assert!(
+        html.contains(">170/180<") || html.contains(">180/170<"),
+        "{html}"
+    );
+    assert!(html.contains(r#"class="link-good""#) && html.contains(r#"class="link-weak""#));
+    assert!(html.contains("node-failed"));
+    assert!(html.contains("Sąsiedzi: Koordynator 170/180"), "{html}");
+    assert!(html.contains("Tablica sąsiadów nieodczytana: timeout"));
+    assert!(html.contains("Nie ma w żadnej tablicy sąsiadów"));
+    // The device in no table is listed but not drawn.
+    assert_eq!(html.matches("<circle").count(), 3);
+}
+
+#[test]
+fn layout_spreads_devices_around_the_coordinator() {
+    let map = network_map();
+    let body = network::body(&network::Network {
+        map: Some((map, tokio::time::Instant::now())),
+        scanning: false,
+    });
+    let svg = body.svg.unwrap();
+    let points: Vec<(&str, &str)> = svg
+        .nodes
+        .iter()
+        .map(|n| (n.x.as_str(), n.y.as_str()))
+        .collect();
+    // Coordinator in the middle; two devices on the first ring, opposite each other.
+    assert_eq!(points[0], ("0", "0"));
+    assert_eq!(points[1..], [("130", "0"), ("-130", "0")]);
+}

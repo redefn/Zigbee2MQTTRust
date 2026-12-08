@@ -80,6 +80,23 @@ fn start() -> Zdo {
                     };
                     vec![areq(zdo::BIND_RSP, vec![req.data[0], req.data[1], st])]
                 }
+                // Three neighbours, at most two per page; 0x0002's table is empty
+                // but claims one entry, which must not loop.
+                zdo::MGMT_LQI_REQ => {
+                    let start = req.data[2];
+                    let (total, count) = match addr {
+                        0x0002 => (1, 0),
+                        _ => (3, (3 - start).min(2)),
+                    };
+                    let mut data = vec![req.data[0], req.data[1], 0, total, start, count];
+                    for i in start..start + count {
+                        data.extend_from_slice(&[0xdd; 8]);
+                        data.extend_from_slice(&[i + 1; 8]);
+                        data.extend_from_slice(&[i + 1, 0x10]);
+                        data.extend_from_slice(&[0x25, 0x02, 1, 100 + i]);
+                    }
+                    vec![areq(zdo::MGMT_LQI_RSP, data)]
+                }
                 _ => vec![],
             };
             for answer in answers {
@@ -163,4 +180,15 @@ async fn broadcast_permit_join_needs_only_the_coordinator() {
         zdo.permit_join(None, 255).await,
         Err(znp::Error::Invalid(_))
     ));
+}
+
+#[tokio::test]
+async fn reads_the_whole_neighbour_table() {
+    let zdo = start();
+    let neighbors = zdo.neighbors(0x0001).await.unwrap();
+    let lqis: Vec<u8> = neighbors.iter().map(|n| n.lqi).collect();
+    assert_eq!(lqis, [100, 101, 102]);
+    assert_eq!(neighbors[2].ieee, Eui64([3; 8]));
+    assert_eq!(neighbors[2].nwk_addr, 0x1003);
+    assert_eq!(zdo.neighbors(0x0002).await.unwrap(), []);
 }
