@@ -15,7 +15,7 @@ quirks. Home Assistant discovery is not planned: the old installation ran with `
 | 1 | Talk to the SLZB-06: probe, resume network, register endpoint 1 | done (#2), verified on hardware (Z-Stack 2.7.1) |
 | 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | done (#2–#5) |
 | 3 | MQTT API, daemon, web interface (htmx) | done (#6–#11), running on the Pi Zero W; a day unattended left |
-| 4 | Network formation, coordinator backup and restore | in code: backup (4.1), formation (4.2), restore (4.3); hardware tests left |
+| 4 | Network formation, coordinator backup and restore | backup (4.1) verified on hardware; formation (4.2) and restore (4.3) in code, hardware tests left |
 | 5 | More devices, groups, OTA, network map, scenes and automations | later |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
@@ -260,8 +260,12 @@ zigbee-herdsman's `adapter-backup.ts` for Z-Stack 3.x.0 (CC2652/CC1352), the onl
 - The file is written atomically and readable by its owner only (0600): it holds the network key.
 
 Tests: NIB fixtures from herdsman in both layouts, a fake adapter answering the NV commands (paged items, aligned
-and packed table entries), the link key derivation, JSON field formats. Not yet compared with a backup Zigbee2MQTT
-wrote for the same adapter: that is the check on the real SLZB-06.
+and packed table entries), the link key derivation, JSON field formats.
+
+Checked on the real SLZB-06 (Z-Stack 2.7.1, 2026-12-08): the backup took 13 s with the daemon stopped, and
+`tools/backup-diff.py` found it equal to the one Zigbee2MQTT wrote for the same adapter in July: network
+parameters, network key, TCLK seed, the dimmer's address and link key. Only frame counters were higher, as
+expected after five months. Field names, types and hex formats match too, so Zigbee2MQTT can read it.
 
 ### 4.2 Formation
 
