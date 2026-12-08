@@ -336,3 +336,36 @@ async fn compares_a_fresh_interview_with_the_stored_record() {
         .collect();
     assert_eq!(found, ["endpoints.2.inClusterList", "appVersion"]);
 }
+
+#[tokio::test]
+async fn configures_again_when_the_key_differs() {
+    let (interviewer, log) = Fake::new().start();
+    let mut device = interviewer
+        .interview(DIMMER_NWK, DIMMER.parse().unwrap())
+        .await
+        .unwrap();
+    // Never configured.
+    assert!(needs_configure(&device).is_some());
+
+    // Zigbee2MQTT's hash of its configure function.
+    device.meta.insert("configured".into(), json!(-123456789));
+    let def = needs_configure(&device).expect("a foreign key is configured again");
+    interviewer.configure(&mut device, def).await.unwrap();
+    assert_eq!(device.meta["configured"], json!(def.configure_key));
+    assert!(needs_configure(&device).is_none());
+    assert_eq!(log.lock().unwrap().binds, [(1, 0x0006), (1, 0x0008)]);
+
+    // Configuring twice records each bind and reporting once.
+    interviewer.configure(&mut device, def).await.unwrap();
+    assert_eq!(device.endpoints[&1].binds.len(), 2);
+    assert_eq!(device.endpoints[&1].configured_reportings.len(), 1);
+
+    let mut unfinished = device.clone();
+    unfinished.meta.clear();
+    unfinished.interview_completed = false;
+    assert!(needs_configure(&unfinished).is_none());
+    let mut unknown = device;
+    unknown.meta.clear();
+    unknown.model_id = Some("other".into());
+    assert!(needs_configure(&unknown).is_none());
+}

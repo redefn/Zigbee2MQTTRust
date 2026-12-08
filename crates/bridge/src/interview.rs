@@ -68,6 +68,21 @@ fn to_json(value: &Value) -> Option<Json> {
     }
 }
 
+/// The definition to configure `device` with when its configure never
+/// succeeded or the definition's steps changed since: `meta.configured`
+/// differs from `configure_key`, the test Zigbee2MQTT makes. A record that
+/// Zigbee2MQTT configured holds its own hash there, so z2m-rs configures such
+/// a device once more; the steps are idempotent. Devices without a finished
+/// interview or a definition have nothing to configure.
+pub fn needs_configure(device: &Device) -> Option<&'static Definition> {
+    if !device.interview_completed {
+        return None;
+    }
+    let def = crate::control::definition(device)?;
+    let configured = device.meta.get("configured").and_then(Json::as_i64);
+    (configured != Some(def.configure_key)).then_some(def)
+}
+
 #[derive(Clone)]
 pub struct Interviewer {
     zdo: Zdo,

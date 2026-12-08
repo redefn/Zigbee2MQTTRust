@@ -80,6 +80,7 @@ pub async fn listen(
         config,
         seen: Duplicates::default(),
         interviewing: HashSet::new(),
+        configuring: HashSet::new(),
         mqtt,
         web,
         availability: Availability::new(&config.availability),
@@ -97,6 +98,8 @@ pub async fn listen(
 /// What a background task reports back to the loop.
 enum Done {
     Interview(Eui64, anyhow::Result<Box<Device>>),
+    /// A known device configured again: the record with what configure did.
+    Configure(Eui64, anyhow::Result<Box<Device>>),
     /// Fields read or set; `errors` go to `<device>/error` when the request came over MQTT.
     Fields {
         ieee: Eui64,
@@ -121,6 +124,8 @@ struct Bridge<'a> {
     config: &'a Config,
     seen: Duplicates,
     interviewing: HashSet<Eui64>,
+    /// Devices whose configure runs in the background.
+    configuring: HashSet<Eui64>,
     mqtt: Option<Publisher>,
     web: Option<std::sync::Arc<crate::web::Shared>>,
     availability: Availability,
@@ -139,6 +144,7 @@ impl Bridge<'_> {
     ) -> anyhow::Result<()> {
         let mut events = self.client.subscribe();
         self.refresh_all();
+        self.configure_stale();
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
         let mut terminate =
@@ -222,6 +228,51 @@ impl Bridge<'_> {
                     reply: false,
                 });
             }
+        });
+    }
+
+    /// Configures the known devices whose `meta.configured` is not their
+    /// definition's key (see [`crate::interview::needs_configure`]).
+    fn configure_stale(&mut self) {
+        let Some(db) = self.db.as_ref() else { return };
+        let stale: Vec<Eui64> = db
+            .devices()
+            .filter(|d| crate::interview::needs_configure(d).is_some())
+            .map(|d| d.ieee_addr)
+            .collect();
+        for ieee in stale {
+            self.configure(ieee);
+        }
+    }
+
+    /// Configures a known device in the background if it needs it and is not
+    /// being configured or interviewed already. A failure is not retried
+    /// until the device announces itself again or z2m-rs restarts.
+    fn configure(&mut self, ieee: Eui64) {
+        let Some(device) = self.db.as_ref().and_then(|db| db.device(ieee)).cloned() else {
+            return;
+        };
+        let Some(def) = crate::interview::needs_configure(&device) else {
+            return;
+        };
+        if self.interviewing.contains(&ieee) || !self.configuring.insert(ieee) {
+            return;
+        }
+        tracing::info!(
+            %ieee,
+            name = self.topic(ieee),
+            stored = ?device.meta.get("configured"),
+            key = def.configure_key,
+            "configuring"
+        );
+        let (interviewer, done) = (self.interviewer.clone(), self.done.clone());
+        tokio::spawn(async move {
+            let mut device = device;
+            let result = interviewer
+                .configure(&mut device, def)
+                .await
+                .map(|()| Box::new(device));
+            let _ = done.send(Done::Configure(ieee, result));
         });
     }
 
@@ -343,6 +394,22 @@ impl Bridge<'_> {
                 tracing::debug!(%ieee, answered, "availability check");
                 if let Some(online) = self.availability.checked(ieee, answered, Instant::now()) {
                     self.announce(ieee, online).await;
+                }
+            }
+            Done::Configure(ieee, result) => {
+                self.configuring.remove(&ieee);
+                match (result, self.db.as_mut()) {
+                    (Ok(device), Some(db)) => {
+                        if db.set_configured(&device) {
+                            db.save_if_changed()?;
+                        }
+                    }
+                    (Ok(_), None) => {}
+                    (Err(err), _) => tracing::warn!(
+                        %ieee,
+                        name = self.topic(ieee),
+                        "configure failed: {err:#}; it is retried when the device announces itself again"
+                    ),
                 }
             }
             Done::Interview(ieee, result) => {
@@ -558,7 +625,9 @@ impl Bridge<'_> {
                     .as_ref()
                     .map(|db| db.device(*ieee).is_some_and(|d| d.interview_completed));
                 // Without a database there is nowhere to keep the result.
-                if known == Some(false) && self.interviewing.insert(*ieee) {
+                if known == Some(true) {
+                    self.configure(*ieee);
+                } else if known == Some(false) && self.interviewing.insert(*ieee) {
                     tracing::info!(%ieee, "new device, interviewing");
                     let data = json!({"ieee_address": ieee.to_string()});
                     self.event("device_joined", data).await;
