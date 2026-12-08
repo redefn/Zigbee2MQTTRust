@@ -15,7 +15,7 @@ quirks. Home Assistant discovery is not planned: the old installation ran with `
 | 1 | Talk to the SLZB-06: probe, resume network, register endpoint 1 | done (#2), verified on hardware (Z-Stack 2.7.1) |
 | 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | done (#2–#5) |
 | 3 | MQTT API, daemon, web interface (htmx) | done (#6–#11), running on the Pi Zero W; a day unattended left |
-| 4 | Network formation, coordinator backup and restore | backup (4.1) verified on hardware; formation (4.2) and restore (4.3) in code, hardware tests left |
+| 4 | Network formation, coordinator backup and restore | done (#12–#14), backup, formation and restore verified on hardware |
 | 5 | More devices, groups, OTA, network map, scenes and automations | later |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
@@ -269,7 +269,7 @@ expected after five months. Field names, types and hex formats match too, so Zig
 
 ### 4.2 Formation
 
-Done in code, not yet run on hardware. `z2m-rs --form-network [--channel N] [--pan-id 0x....]` ports
+Done, checked on hardware (see 4.3). `z2m-rs --form-network [--channel N] [--pan-id 0x....]` ports
 zigbee-herdsman's `beginCommissioning` for Z-Stack 3.x.0:
 
 1. Delete the NIB, set `STARTUP_OPTION` to clear state and configuration, soft reset (`SYS_RESET_REQ`, wait for
@@ -292,7 +292,7 @@ a PAN ID collision (no `hasConfigured` flag written) and invalid options (nothin
 
 ### 4.3 Restore
 
-Done in code, not yet run on hardware. `z2m-rs --restore <path>` puts a `coordinator_backup.json` (from z2m-rs or
+Done, checked on hardware. `z2m-rs --restore <path>` puts a `coordinator_backup.json` (from z2m-rs or
 Zigbee2MQTT) onto the adapter and starts the network, so a new or reflashed adapter takes over without re-pairing.
 Ported from zigbee-herdsman's `beginRestore` and `restoreBackup` for Z-Stack 3.x.0:
 
@@ -315,3 +315,14 @@ suggests `--start`. `--restore` and `--form-network` exclude each other.
 Tests: table serialisation against hand-checked bytes (aligned and packed), seed shift recovery, NIB patching, a
 backup larger than the tables, Zigbee2MQTT's JSON, and a round trip on the fake adapter: restore, back up again,
 compare (equal except the counters, which are 2500 higher).
+
+Checked on the real SLZB-06 (2026-12-08), formation and restore together, since restoring the network the adapter
+already holds is refused: `--form-network --backup pre-form.json` saved the network and formed a new one (random
+PAN ID, extended PAN ID = coordinator IEEE, channel 11) in 25 s; `--restore pre-form.json --backup formed.json` put
+the old network back in 47 s. With the daemon started again, the dimmer answered every read within a second, with no
+re-pairing and the same link quality. A backup taken afterwards equals `pre-form.json` except the counters, 2500
+higher as intended. The daemon was down for about three minutes.
+
+Found on the way: formation leaves the address manager table alone (as herdsman's commissioning does), so a backup
+of the freshly formed network still lists the old network's devices, without link keys. Restore rewrites the whole
+table, so it does not matter there; after a formation alone those entries are stale.
