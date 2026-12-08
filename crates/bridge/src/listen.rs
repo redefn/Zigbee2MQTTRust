@@ -26,6 +26,7 @@ use crate::database::{Database, Device, NwkUpdate};
 use crate::interview::Interviewer;
 use crate::mqtt::{Publisher, Request};
 use crate::network_map::{self, NetworkMap};
+use crate::scenes::SceneStore;
 use crate::state::{show, StateStore, SAVE_INTERVAL};
 use crate::zcl_request::ZclClient;
 use znp::{Client, Frame, FrameType};
@@ -48,8 +49,10 @@ pub async fn listen(
     mut db: Option<Database>,
     coordinator: Eui64,
     mut store: StateStore,
+    scenes: SceneStore,
     config: &Config,
 ) -> anyhow::Result<()> {
+    let scenes = std::sync::Arc::new(std::sync::Mutex::new(scenes));
     tracing::info!(state = ?store.path(), "listening for device frames, Ctrl-C to stop");
     for device in db.iter().flat_map(|db| db.devices()) {
         if let Some(state) = store.get(device.ieee_addr) {
@@ -63,7 +66,7 @@ pub async fn listen(
     };
     let web = match &config.web {
         Some(web) => {
-            let shared = crate::web::Shared::new(requests_tx.clone());
+            let shared = crate::web::Shared::new(requests_tx.clone(), scenes.clone());
             crate::web::serve(web.listen, shared.clone()).await?;
             Some(shared)
         }
@@ -79,6 +82,7 @@ pub async fn listen(
         zdo: znp::zdo::Zdo::new(client.clone()),
         coordinator,
         mapping: false,
+        scenes,
         db: &mut db,
         store: &mut store,
         config,
@@ -138,6 +142,8 @@ struct Bridge<'a> {
     coordinator: Eui64,
     /// A network map scan is running.
     mapping: bool,
+    /// Shared with the web interface, which edits them.
+    scenes: std::sync::Arc<std::sync::Mutex<SceneStore>>,
 }
 
 impl Bridge<'_> {
@@ -402,8 +408,10 @@ impl Bridge<'_> {
 
     async fn on_request(&mut self, request: Request) {
         match request {
+            Request::ScenesChanged => self.publish_scenes().await,
             Request::Connected => {
                 self.publish_devices().await;
+                self.publish_scenes().await;
                 let known: Vec<(Eui64, bool)> = self
                     .db
                     .iter()
@@ -500,6 +508,7 @@ impl Bridge<'_> {
                 Err(err) => Err(err),
             },
             "permit_join" => self.permit_join(payload).await,
+            "scene_run" => self.run_scene(payload).await,
             "devices" => {
                 self.publish_devices().await;
                 Ok(Json::Null)
@@ -509,6 +518,50 @@ impl Bridge<'_> {
         if let Some(mqtt) = &self.mqtt {
             mqtt.response(name, result).await;
         }
+    }
+
+    async fn publish_scenes(&self) {
+        let Some(mqtt) = &self.mqtt else { return };
+        let scenes: Vec<Json> = self
+            .scenes
+            .lock()
+            .unwrap()
+            .all()
+            .iter()
+            .map(|s| s.to_json())
+            .collect();
+        mqtt.publish_json("bridge/scenes", &Json::Array(scenes), true)
+            .await;
+    }
+
+    /// `{"scene": "Wieczór"}` (a name or an id): sends each device its fields,
+    /// as `<device>/set` would; failures go to `<device>/error`.
+    async fn run_scene(&mut self, payload: &[u8]) -> Result<Json, String> {
+        let wanted = serde_json::from_slice::<Json>(payload)
+            .ok()
+            .and_then(|v| match v.get("scene")? {
+                Json::String(s) => Some(s.clone()),
+                Json::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .ok_or("expected {\"scene\": name or id}")?;
+        let scene = self
+            .scenes
+            .lock()
+            .unwrap()
+            .find(&wanted)
+            .cloned()
+            .ok_or_else(|| format!("no scene '{wanted}'"))?;
+        tracing::info!(
+            scene = scene.name,
+            devices = scene.devices.len(),
+            "running scene"
+        );
+        for (ieee, fields) in &scene.devices {
+            let payload = Json::Object(fields.clone()).to_string();
+            self.device_request(ieee, payload.as_bytes(), true).await;
+        }
+        Ok(json!({"scene": scene.name, "devices": scene.devices.len()}))
     }
 
     /// Starts a network map scan in the background, one at a time.

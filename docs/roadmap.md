@@ -16,7 +16,7 @@ quirks. Home Assistant discovery is not planned: the old installation ran with `
 | 2 | Zigbee traffic: ZCL/ZDO, device database, permit join, interview, first converter | done (#2–#5) |
 | 3 | MQTT API, daemon, web interface (htmx) | done (#6–#11), running on the Pi Zero W; a day unattended left |
 | 4 | Network formation, coordinator backup and restore | backup (4.1) verified on hardware; formation (4.2) and restore (4.3) in code, hardware tests left |
-| 5 | Network map, more devices, groups, OTA, scenes and automations | network map (5.1) in code, hardware check left |
+| 5 | Network map, the mock-up's other views, more devices, groups, OTA, automations | network map (5.1) and scenes (5.2) in code, hardware checks left |
 
 **Scope answers.** Permit join and device interview are in phase 2 (CLI first) and are exposed over MQTT in phase 3.
 Network formation is not in phases 2 or 3: the existing network, formed by Zigbee2MQTT, already resumes with
@@ -318,9 +318,20 @@ compare (equal except the counters, which are 2500 higher).
 
 ## Phase 5: network map and more devices
 
-Order, decided 2026-12-08: the network map first, since it is useful with the one dimmer already; then more
-devices, starting with plugs and relays (On/Off with Electrical Measurement 0x0B04 and Metering 0x0702). Groups,
-OTA, scenes and automations come after those, when there are several devices to group or automate.
+Order, decided 2026-12-08: the network map first, since it is useful with the one dimmer already; then the
+mock-up's other views; then more devices, starting with plugs and relays (On/Off with Electrical Measurement
+0x0B04 and Metering 0x0702). Groups and OTA come after those.
+
+The mock-up's views, in the order they are built:
+
+1. Navigation and scenes (5.2): useful with the dimmer's two channels.
+2. Floor plan ("Plan domu"): rooms drawn on a plan, devices placed in them, edited on a computer or tablet.
+3. Automations and sensor definitions ("Automatyzacje", "Czujniki"): a rule engine (event, conditions, actions,
+   switching off later) and the sensors that feed it. They need sensor devices to be worth more than a
+   mock-up, so they come with the first sensors. The mock-up's sensor definitions map raw MQTT values to
+   states by hand; z2m-rs knows its devices' fields from their definitions, so that screen becomes naming
+   states and thresholds rather than parsing payloads. Scene triggers at a time or on a sensor event come
+   with the same engine.
 
 ### 5.1 Network map
 
@@ -350,3 +361,27 @@ coordinator, the scan on fake tables (routers asked once, end devices never, ret
 unknown IEEE addresses resolved), JSON, the page before, during and after a scan, and the layout.
 
 Left: a scan on the real network, its time and the dimmer's LQI recorded here.
+
+### 5.2 Navigation and scenes
+
+Done in code, not yet run on hardware.
+
+- Tabs Dom, Sceny and Sieć: in the header on wide screens, a bottom bar on phones, as in the mock-up's phone
+  screens.
+- A scene is a name and, per device, the message `<device>/set` takes (`{"state_l1":"ON","brightness_l1":152}`);
+  running it sends each one, so devices left out stay as they are. Scenes live in `scenes.json` next to
+  `state.json`, written after every change (atomically, as the database).
+- `/scenes`: the list and an editor per scene (`/scenes/<id>`; on phones the editor replaces the list). Every
+  channel of every supported device has a row: in the scene or not, on or off, brightness. The form is saved on
+  every change, with no save button; the list, the message preview and the home page's buttons update over
+  Server-Sent Events. Names are unique (case ignored). "Uruchom teraz" runs it, "Usuń" deletes it.
+- Home: a button per scene under the header runs it.
+- MQTT: `bridge/request/scene_run` with `{"scene": "Wieczór"}` (name or id), answered on
+  `bridge/response/scene_run`; `bridge/scenes` (retained) lists the scenes with what they send.
+- Server-Sent Events take `?page=<path>` so fragments can depend on the page listening (the scene marked in the
+  list).
+- Only manual scenes so far: the mock-up's "at a time" and "on an event" triggers come with automations.
+
+Tests: the scene store (ids, unique names, file round trip), the form (on/off, brightness only when on, rows
+left out, devices not shown kept), the pages and handlers (new, save, refused duplicate name, run, delete,
+fragments), the home page's buttons.

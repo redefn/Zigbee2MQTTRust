@@ -16,9 +16,10 @@
       <h1>{{ title }}</h1>
       {{ summary|safe }}
     </div>
-    <a class="nav-link" href="/network">Sieć</a>
     <button type="button" class="btn-ghost" id="permit-join" hx-post="/permit-join" hx-swap="outerHTML">Dodaj urządzenie</button>
+    {% include "nav.html" %}
   </header>
+  {{ chips|safe }}
   <main class="sections">
     {% for section in sections %}
     <section class="room" aria-labelledby="room-{{ loop.index }}">

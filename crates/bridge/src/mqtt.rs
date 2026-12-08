@@ -9,7 +9,8 @@
 //! | `bridge/state` | out, retained | `{"state":"online"}`, `offline` as Last Will and on stop |
 //! | `bridge/devices` | out, retained | the device list |
 //! | `bridge/event` | out | joins, interviews, leaves |
-//! | `bridge/request/<name>` | in | `permit_join` with `{"time":60}`, `devices`, `networkmap` |
+//! | `bridge/scenes` | out, retained | the scenes, with what each sends to which device |
+//! | `bridge/request/<name>` | in | `permit_join` with `{"time":60}`, `devices`, `networkmap`, `scene_run` with `{"scene":"Wieczór"}` |
 //! | `bridge/response/<name>` | out | `{"status":"ok","data":...}` or `{"status":"error","error":"..."}` |
 //! | `<device>` | out, retained | the device's state |
 //! | `<device>/set`, `<device>/get` | in | fields to set, fields to read |
@@ -37,6 +38,8 @@ pub enum Request {
     /// (Re)connected: retained topics may be gone if the broker restarted
     /// without persistence, so publish them again.
     Connected,
+    /// The web interface changed a scene: publish the list again.
+    ScenesChanged,
     Set {
         device: String,
         payload: Vec<u8>,

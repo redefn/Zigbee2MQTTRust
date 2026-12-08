@@ -22,7 +22,7 @@ fn dimmer(state: Json) -> DeviceView {
 
 fn shared(devices: Vec<DeviceView>) -> (Arc<Shared>, mpsc::Receiver<Request>) {
     let (tx, rx) = mpsc::channel(8);
-    let shared = Shared::new(tx);
+    let shared = Shared::new(tx, Default::default());
     shared.set_devices(devices);
     (shared, rx)
 }
@@ -307,7 +307,10 @@ async fn network_page_before_and_after_a_scan() {
     assert!(html.contains("Tablica sąsiadów nieodczytana: timeout"));
     assert!(html.contains("Nie ma w żadnej tablicy sąsiadów"));
     // The device in no table is listed but not drawn.
-    assert_eq!(html.matches("<circle").count(), 3);
+    let map = network::body(&shared.network.read().unwrap())
+        .render()
+        .unwrap();
+    assert_eq!(map.matches("<circle").count(), 3);
 }
 
 #[test]
@@ -326,4 +329,119 @@ fn layout_spreads_devices_around_the_coordinator() {
     // Coordinator in the middle; two devices on the first ring, opposite each other.
     assert_eq!(points[0], ("0", "0"));
     assert_eq!(points[1..], [("130", "0"), ("-130", "0")]);
+}
+
+#[tokio::test]
+async fn scenes_are_added_edited_run_and_removed() {
+    let (shared, mut rx) = shared(vec![dimmer(json!({}))]);
+    let html = body(scenes_page(Ax(shared.clone())).await).await;
+    assert!(html.contains("Brak scen"), "{html}");
+    assert!(
+        html.contains(r#"href="/scenes" aria-current="page""#),
+        "{html}"
+    );
+
+    let mut changes = shared.changes.subscribe();
+    let added = scene_new(Ax(shared.clone())).await;
+    assert_eq!(added.headers()["hx-redirect"], "/scenes/1");
+    assert!(matches!(changes.recv().await.unwrap(), Change::Scenes));
+    assert_eq!(rx.recv().await.unwrap(), Request::ScenesChanged);
+
+    // l1 on at 152, l2 off; the l2 brightness is not sent for a channel turned off.
+    let form: HashMap<String, String> = [
+        ("name", "Wieczór"),
+        ("inc:0xa4c1380123456789:l1", "1"),
+        ("on:0xa4c1380123456789:l1", "1"),
+        ("bri:0xa4c1380123456789:l1", "152"),
+        ("inc:0xa4c1380123456789:l2", "1"),
+        ("bri:0xa4c1380123456789:l2", "90"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .into();
+    assert_eq!(
+        scene_save(Ax(shared.clone()), Path(1), Form(form)).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(rx.recv().await.unwrap(), Request::ScenesChanged);
+    let scene = shared.scenes.lock().unwrap().get(1).cloned().unwrap();
+    assert_eq!(scene.name, "Wieczór");
+    assert_eq!(
+        Json::Object(scene.devices[DIMMER].clone()),
+        json!({"state_l1": "ON", "brightness_l1": 152, "state_l2": "OFF"})
+    );
+
+    let html = body(scene_page(Ax(shared.clone()), Path(1)).await).await;
+    assert!(html.contains(r#"value="Wieczór""#), "{html}");
+    assert!(
+        html.contains(r#"name="bri:0xa4c1380123456789:l1" min="1" max="254" value="152""#),
+        "{html}"
+    );
+    assert!(html.contains("W scenie: 1 urządzenie"));
+    assert!(html.contains("Living room dimmer/set"));
+    let fragments = scene_fragments(&shared, Some(1)).unwrap();
+    for id in ["scene-list", "scene-chips", "scene-summary-1"] {
+        assert!(fragments.contains(&format!(r#"id="{id}""#)), "{id}");
+    }
+    assert!(fragments.contains(r#"href="/scenes/1" aria-current="page""#));
+    assert!(body(home(Ax(shared.clone())).await)
+        .await
+        .contains(r#"hx-post="/scenes/1/run""#));
+
+    // A second scene may not take the same name.
+    scene_new(Ax(shared.clone())).await;
+    let form = HashMap::from([("name".to_string(), "wieczór".to_string())]);
+    assert_eq!(
+        scene_save(Ax(shared.clone()), Path(2), Form(form)).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let ran = body(scene_run(Ax(shared.clone()), Path(1)).await).await;
+    assert_eq!(ran, "Wysłano do: 1 urządzenie.");
+    while let Ok(request) = rx.try_recv() {
+        if let Request::Bridge { name, payload } = request {
+            assert_eq!(
+                (name.as_str(), payload.as_slice()),
+                ("scene_run", br#"{"scene":1}"#.as_slice())
+            );
+        }
+    }
+    assert_eq!(
+        scene_run(Ax(shared.clone()), Path(9)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let removed = scene_delete(Ax(shared.clone()), Path(1)).await;
+    assert_eq!(removed.headers()["hx-redirect"], "/scenes");
+    assert!(shared.scenes.lock().unwrap().get(1).is_none());
+    assert_eq!(
+        scene_page(Ax(shared.clone()), Path(1)).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test]
+fn scene_form_keeps_devices_the_page_does_not_show() {
+    let d = dimmer(json!({}));
+    let old = crate::scenes::Scene {
+        id: 1,
+        name: "Noc".into(),
+        devices: [
+            (
+                "0x0101010101010101".to_string(),
+                json!({"state": "OFF"}).as_object().unwrap().clone(),
+            ),
+            (
+                DIMMER.to_string(),
+                json!({"state_l1": "ON"}).as_object().unwrap().clone(),
+            ),
+        ]
+        .into(),
+    };
+    // Every row unticked: the dimmer leaves the scene, the other device stays.
+    let scene = scenes::from_form(&old, &HashMap::new(), &[d]);
+    assert_eq!(scene.name, "Noc");
+    assert_eq!(
+        scene.devices.keys().collect::<Vec<_>>(),
+        ["0x0101010101010101"]
+    );
 }

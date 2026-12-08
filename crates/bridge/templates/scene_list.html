@@ -1,0 +1,14 @@
+<div class="scene-list" id="scene-list">
+  <ul>
+    {% for item in items %}
+    <li>
+      <a href="/scenes/{{ item.id }}"{% if item.current %} aria-current="page"{% endif %}>
+        <span class="tile-name">{{ item.name }}</span>
+        <span class="muted small">{{ item.summary }}</span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% if items.is_empty() %}<p class="muted">Brak scen. Scena włącza kilka świateł naraz, każde z własną jasnością.</p>{% endif %}
+  <button type="button" class="btn-ghost" hx-post="/scenes/new" hx-swap="none">+ Nowa scena</button>
+</div>

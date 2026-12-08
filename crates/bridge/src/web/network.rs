@@ -74,6 +74,7 @@ pub struct NetworkBody {
 #[derive(Template)]
 #[template(path = "network.html")]
 pub struct NetworkPage {
+    pub active: &'static str,
     pub body: NetworkBody,
 }
 

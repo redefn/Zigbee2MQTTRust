@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121417">
+<title>Sceny</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/htmx.min.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="top-text">
+      <h1>Sceny</h1>
+      <span class="summary">Kilka urządzeń naraz, jednym przyciskiem</span>
+    </div>
+    {% include "nav.html" %}
+  </header>
+  <main class="scenes{% if editor.is_some() %} has-editor{% endif %}">
+    {{ list|safe }}
+    {% if let Some(editor) = editor %}{{ editor|safe }}{% else %}
+    <p class="muted scene-hint">Wybierz scenę z listy albo dodaj nową.</p>
+    {% endif %}
+  </main>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
