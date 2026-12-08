@@ -8,8 +8,10 @@ use bytes::{Buf, BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
 pub mod af;
+pub mod backup;
 pub mod client;
 pub mod mt;
+pub mod nv;
 mod queue;
 pub mod transport;
 pub mod zdo;
@@ -128,6 +130,8 @@ pub enum Error {
         "unsupported coordinator address {0:?}, expected tcp://host:port or a serial device path"
     )]
     Address(String),
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 fn fcs(bytes: &[u8]) -> u8 {
